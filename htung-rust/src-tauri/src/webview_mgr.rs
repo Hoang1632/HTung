@@ -884,6 +884,23 @@ impl WebviewManager {
         }
         count
     }
+
+    /// Close all tracked child webviews cleanly during application shutdown.
+    pub fn close_all(&self, app: &AppHandle) {
+        let labels: Vec<String> = match self.entries.lock() {
+            Ok(mut map) => {
+                let out = map.values().map(|m| m.label.clone()).collect();
+                map.clear();
+                out
+            }
+            Err(_) => Vec::new(),
+        };
+        for label in labels {
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.close();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

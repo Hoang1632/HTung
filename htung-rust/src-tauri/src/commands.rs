@@ -7,10 +7,25 @@ use crate::storage::{load_workspace_from_dir, log_crash, save_workspace_to_dir};
 use crate::webview_mgr::{redact_url_for_log, WebviewManager};
 use serde::Serialize;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, Webview};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
+
+/// Resolve workspace storage directory. Supports optional `HTUNG_DATA_DIR` override for
+/// isolated QA testing without ever touching the user's real `%APPDATA%\com.htung.app` profile.
+pub fn resolve_storage_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Ok(override_dir) = std::env::var("HTUNG_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    app.path()
+        .app_data_dir()
+        .map_err(|e| format!("app_data_dir error: {e}"))
+}
 
 /// [P1-10] Enforce that ONLY the trusted local `"main"` shell webview may invoke app IPC commands.
 /// Child webviews (`wv-*`) hosting external third-party pages are unconditionally rejected.
@@ -59,10 +74,7 @@ pub fn load_workspace(
     account_id: Option<String>,
 ) -> Result<Option<Value>, String> {
     ensure_trusted_caller(&webview)?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir error: {e}"))?;
+    let dir = resolve_storage_dir(&app)?;
     Ok(load_workspace_from_dir(&dir, account_id.as_deref()))
 }
 
@@ -74,10 +86,7 @@ pub fn save_workspace(
     data: Value,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir error: {e}"))?;
+    let dir = resolve_storage_dir(&app)?;
     if let Err(e) = save_workspace_to_dir(&dir, account_id.as_deref(), &data) {
         log_crash(&dir, "Database Save Error", &e);
         return Err(e);
