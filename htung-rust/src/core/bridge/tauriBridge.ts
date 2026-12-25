@@ -58,6 +58,7 @@ export interface CalendarEvent {
 export interface CleanMemoryResult {
   success: boolean;
   freedWebviews: number;
+  note?: string;
   error?: string;
 }
 

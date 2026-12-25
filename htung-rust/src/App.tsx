@@ -1085,18 +1085,26 @@ function App() {
   };
 
   const handleTurboPurgeRAM = async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      showToast('Thu hồi WebView đóng băng chỉ khả dụng trong ứng dụng Desktop HTUNG.', 'info');
+      return;
+    }
     try {
       const res = await cleanMemory();
       if (res.success) {
-        alert(
-          `⚡ Đã giải phóng bộ nhớ RAM và dọn sạch cache thành công! (Đã giải phóng ${res.freedWebviews} webview)`
-        );
+        const msg =
+          res.freedWebviews > 0
+            ? `Đã thu hồi ${res.freedWebviews} WebView đóng băng (giữ nguyên cookie/phiên đăng nhập).`
+            : 'Không có WebView đóng băng cần thu hồi. Bật ❄️ hoặc Eco Mode để tạm ngưng cửa sổ ẩn.';
+        showToast(msg, 'info');
       } else {
-        console.warn('clean_memory trả về lỗi:', res.error);
+        showToast(`Thu hồi bộ nhớ thất bại: ${res.error || 'Lỗi không xác định'}`, 'error');
       }
     } catch (e) {
-      console.warn('Lỗi clean memory:', e);
+      showToast(
+        `Lỗi gọi clean_memory: ${e instanceof Error ? e.message : String(e)}`,
+        'error'
+      );
     }
   };
 
@@ -2136,6 +2144,7 @@ function App() {
           }}
         />
         <button 
+          type="button"
           className="paste-btn"
           onClick={async () => {
             try {
@@ -2144,9 +2153,12 @@ function App() {
                 addWindow(text.trim());
                 const input = document.getElementById('dock-input-field') as HTMLInputElement;
                 if (input) input.value = '';
+              } else {
+                showToast('Clipboard đang trống — hãy sao chép một đường dẫn web trước.', 'info');
               }
             } catch (err) {
               console.error('Không thể đọc Clipboard', err);
+              showToast('Không thể đọc Clipboard — hãy dán trực tiếp vào ô địa chỉ (Ctrl+K).', 'error');
             }
           }}
         >
@@ -2158,9 +2170,11 @@ function App() {
         {/* CỤM NÚT TIỆN ÍCH TIA SÉT & CÀI ĐẶT CĂN CHỈNH KHOẢNG CÁCH - VECTOR MONOCHROME SVGS */}
         <div className="dock-actions-group">
           <button 
+            type="button"
             className="dock-action-btn purge-btn" 
             onClick={handleTurboPurgeRAM} 
-            title="Giải phóng RAM & Dọn dẹp cache tức thì (Turbo Purge)"
+            aria-label="Thu hồi WebView đóng băng"
+            title="Thu hồi các cửa sổ WebView đang đóng băng (không xóa cookie đăng nhập)"
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />

@@ -56,13 +56,28 @@ const ACCOUNT_ICON = (
 );
 
 const GOOGLE_ICON = (
-  <img
-    src="https://upload.wikimedia.org/wikipedia/commons/5/53/Google_%22G%22_Logo.svg"
-    width={20}
-    height={20}
-    alt="Google"
-    loading="lazy"
-  />
+  <svg width={18} height={18} viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      fill="currentColor"
+      d="M12 10.2v3.9h5.5c-.24 1.26-.96 2.33-2.04 3.04l3.3 2.56c1.92-1.77 3.03-4.38 3.03-7.47 0-.72-.06-1.42-.19-2.03H12z"
+      opacity="0.9"
+    />
+    <path
+      fill="currentColor"
+      d="M6.53 14.32l-.74.57-2.63 2.05C4.8 20.19 8.14 22.4 12 22.4c2.97 0 5.46-.98 7.28-2.66l-3.3-2.56c-.98.66-2.23 1.05-3.98 1.05-3.06 0-5.65-2.07-6.57-4.85z"
+      opacity="0.7"
+    />
+    <path
+      fill="currentColor"
+      d="M3.16 7.06C2.42 8.53 2 10.21 2 12s.42 3.47 1.16 4.94l3.37-2.62a6.45 6.45 0 0 1 0-4.64L3.16 7.06z"
+      opacity="0.5"
+    />
+    <path
+      fill="currentColor"
+      d="M12 5.77c1.62 0 3.07.56 4.21 1.65l3.15-3.15C17.45 2.49 14.97 1.6 12 1.6 8.14 1.6 4.8 3.81 3.16 7.06l3.37 2.62C7.45 7.84 9.04 5.77 12 5.77z"
+      opacity="0.8"
+    />
+  </svg>
 );
 
 // ============================================================================
@@ -390,11 +405,11 @@ export const GeneralTabContent = memo(function GeneralTabContent({
       <div className="setting-section hiphop-box section-row">
         <div className="section-text-max">
           <div className="label-with-tag">
-            <span className="section-label bold gold-text">⚡ 808 TURBO PURGE & LOW-LATENCY (ECO MODE)</span>
-            <span className="hiphop-pill amber font-mono">RECOMMENDED</span>
+            <span className="section-label bold gold-text">⚡ ECO MODE (TẠM NGƯNG WEBVIEW ẨN)</span>
+            <span className="hiphop-pill amber font-mono">TIẾT KIỆM TÀI NGUYÊN</span>
           </div>
           <p className="section-hint leading">
-            Tự động đình chỉ tiến trình âm thanh và GPU của các cửa sổ nền khi bị che khuất. Giữ CPU máy tính luôn mát và giải phóng 100% RAM đồ họa.
+            Gọi WebView2 TrySuspend cho các cửa sổ ngoài khung nhìn/bị che và giảm hiệu ứng mờ/bóng GPU trên vỏ ứng dụng. Không tự đóng tab đang mở, không xóa cookie hay đăng xuất phiên làm việc.
           </p>
         </div>
 

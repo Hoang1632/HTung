@@ -1,10 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for HTUNG main window and child webviews",
-  "windows": ["main"],
+  "description": "Strictly scoped capability for the trusted local main shell webview only (child webviews receive no IPC permissions)",
+  "webviews": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
     "opener:default"
   ]
 }
