@@ -70,6 +70,8 @@ export interface WorkspaceWindowViewProps {
   spawnDelayMs?: number;
   onHeaderPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void;
   onStatusChange?: (status: 'active' | 'loading' | 'frozen' | 'hidden' | 'error', errorMessage?: string) => void;
+  onNativeGenChange?: (generation: number | null) => void;
+  onNativeCloseError?: (generation: number | undefined, errorMessage: string) => void;
   onToggleAutoScale: () => void;
   onToggleFreeze: () => void;
   onToggleLock: () => void;
@@ -100,6 +102,8 @@ export function WorkspaceWindowView({
   spawnDelayMs = 0,
   onHeaderPointerDown,
   onStatusChange,
+  onNativeGenChange,
+  onNativeCloseError,
   onToggleAutoScale,
   onToggleFreeze,
   onToggleLock,
@@ -114,9 +118,11 @@ export function WorkspaceWindowView({
   const winZIndexRef = useRef(win.zIndex);
   const onUpdateUrlRef = useRef(onUpdateUrl);
   const onStatusChangeRef = useRef(onStatusChange);
+  const onNativeGenChangeRef = useRef(onNativeGenChange);
+  const onNativeCloseErrorRef = useRef(onNativeCloseError);
   const isEditingUrlRef = useRef(false);
 
-  // Per-window lifecycle state machine & serialized command queue (P0-04)
+  // Per-window lifecycle state machine, generation token & single-in-flight coalesced bounds (P0-04, R2-4)
   const mountedRef = useRef(true);
   const lifecycleGenRef = useRef(0);
   const activeBackendGenRef = useRef<number | null>(null);
@@ -124,6 +130,11 @@ export function WorkspaceWindowView({
   const spawnedRef = useRef(false);
   const prevFrozenRef = useRef<boolean>(Boolean(win.isFrozen));
   const lastBoundsRef = useRef<LastBoundsSnapshot | null>(null);
+  const boundsInFlightRef = useRef(false);
+  const pendingBoundsRef = useRef<{ snapshot: LastBoundsSnapshot; force: boolean; seq: number } | null>(null);
+  const boundsSeqRef = useRef(0);
+  const boundsRetryTimerRef = useRef<number | null>(null);
+  const boundsRetryCountRef = useRef(0);
   const rafSyncRef = useRef<number | null>(null);
   const retryTimersRef = useRef<number[]>([]);
 
@@ -177,6 +188,19 @@ export function WorkspaceWindowView({
   useEffect(() => {
     onStatusChangeRef.current = onStatusChange;
   }, [onStatusChange]);
+
+  useEffect(() => {
+    onNativeGenChangeRef.current = onNativeGenChange;
+  }, [onNativeGenChange]);
+
+  useEffect(() => {
+    onNativeCloseErrorRef.current = onNativeCloseError;
+  }, [onNativeCloseError]);
+
+  const setActiveBackendGen = useCallback((gen: number | null) => {
+    activeBackendGenRef.current = gen;
+    onNativeGenChangeRef.current?.(gen);
+  }, []);
 
   useEffect(() => {
     isEditingUrlRef.current = isEditingUrl;
@@ -245,47 +269,107 @@ export function WorkspaceWindowView({
     };
   }, [win.isFrozen, win.autoScale, isOverlayHidden, navError, ecoMode]);
 
+  // [R2-4] Single-in-flight coalesced bounds pump with ACK-gated cache & bounded retries.
+  // - Never writes `lastBoundsRef` BEFORE backend ACK.
+  // - Priority `visible: false` (e.g. popup/modal) immediately supersedes older queued `visible: true`.
+  const drainBoundsQueue = useCallback(() => {
+    if (boundsInFlightRef.current) return;
+    const item = pendingBoundsRef.current;
+    if (!item) return;
+    pendingBoundsRef.current = null;
+
+    if (!isNative || isForexApp || !spawnedRef.current || win.isFrozen) return;
+    const targetGen = activeBackendGenRef.current;
+    if (targetGen === null) return;
+
+    const { snapshot, force, seq } = item;
+    const prev = lastBoundsRef.current;
+    if (
+      !force &&
+      prev &&
+      prev.x === snapshot.x &&
+      prev.y === snapshot.y &&
+      prev.width === snapshot.width &&
+      prev.height === snapshot.height &&
+      prev.visible === snapshot.visible &&
+      prev.zOrder === snapshot.zOrder &&
+      prev.suspendWhenHidden === snapshot.suspendWhenHidden &&
+      Math.abs(prev.zoomFactor - snapshot.zoomFactor) <= 0.02
+    ) {
+      return;
+    }
+
+    boundsInFlightRef.current = true;
+    webviewSetBounds({
+      id: win.id,
+      x: snapshot.x,
+      y: snapshot.y,
+      width: Math.max(1, snapshot.width),
+      height: Math.max(1, snapshot.height),
+      visible: snapshot.visible,
+      zoomFactor: snapshot.zoomFactor,
+      zOrder: snapshot.zOrder,
+      suspendWhenHidden: snapshot.suspendWhenHidden,
+      generation: targetGen,
+    })
+      .then((res) => {
+        boundsInFlightRef.current = false;
+        if (!mountedRef.current || activeBackendGenRef.current !== targetGen) return;
+        if (res?.ok && seq === boundsSeqRef.current) {
+          // Only cache AFTER real backend ACK matching both generation AND latest sequence!
+          lastBoundsRef.current = snapshot;
+          boundsRetryCountRef.current = 0;
+        }
+        if (pendingBoundsRef.current) {
+          drainBoundsQueue();
+        }
+      })
+      .catch((err) => {
+        boundsInFlightRef.current = false;
+        if (!mountedRef.current || !spawnedRef.current || activeBackendGenRef.current !== targetGen) {
+          return;
+        }
+        // Do NOT cache failed bounds — allow immediate retry!
+        lastBoundsRef.current = null;
+        console.warn(`[WebView2] set_bounds failed for ${win.id} (gen=${targetGen}):`, err);
+
+        if (pendingBoundsRef.current) {
+          drainBoundsQueue();
+          return;
+        }
+        if (boundsRetryCountRef.current < 3) {
+          boundsRetryCountRef.current += 1;
+          const retrySeq = ++boundsSeqRef.current;
+          if (boundsRetryTimerRef.current !== null) {
+            window.clearTimeout(boundsRetryTimerRef.current);
+          }
+          boundsRetryTimerRef.current = window.setTimeout(() => {
+            boundsRetryTimerRef.current = null;
+            if (!mountedRef.current || activeBackendGenRef.current !== targetGen) return;
+            const fresh = measureHostBounds();
+            if (fresh) {
+              pendingBoundsRef.current = { snapshot: fresh, force: true, seq: retrySeq };
+              drainBoundsQueue();
+            }
+          }, 150 * boundsRetryCountRef.current);
+        }
+      });
+  }, [isNative, isForexApp, win.id, win.isFrozen, measureHostBounds]);
+
   const syncBoundsNow = useCallback(
     (force = false) => {
       if (!isNative || isForexApp || !spawnedRef.current || win.isFrozen) return;
+      if (activeBackendGenRef.current === null) return;
       const next = measureHostBounds();
       if (!next) return;
 
-      const prev = lastBoundsRef.current;
-      if (
-        !force &&
-        prev &&
-        prev.x === next.x &&
-        prev.y === next.y &&
-        prev.width === next.width &&
-        prev.height === next.height &&
-        prev.visible === next.visible &&
-        prev.zOrder === next.zOrder &&
-        prev.suspendWhenHidden === next.suspendWhenHidden &&
-        Math.abs(prev.zoomFactor - next.zoomFactor) <= 0.02
-      ) {
-        return;
-      }
-
-      lastBoundsRef.current = next;
-      webviewSetBounds({
-        id: win.id,
-        x: next.x,
-        y: next.y,
-        width: Math.max(1, next.width),
-        height: Math.max(1, next.height),
-        visible: next.visible,
-        zoomFactor: next.zoomFactor,
-        zOrder: next.zOrder,
-        suspendWhenHidden: next.suspendWhenHidden,
-      }).catch((err) => {
-        // Ignore transient missing handle while transitioning states
-        if (spawnedRef.current && mountedRef.current) {
-          console.warn(`[WebView2] set_bounds failed for ${win.id}:`, err);
-        }
-      });
+      const seq = ++boundsSeqRef.current;
+      // Priority hide: if overlay/popup is open (`visible: false`), force immediate supersede!
+      const forceEffective = force || !next.visible;
+      pendingBoundsRef.current = { snapshot: next, force: forceEffective, seq };
+      drainBoundsQueue();
     },
-    [isNative, isForexApp, win.id, win.isFrozen, measureHostBounds]
+    [isNative, isForexApp, win.isFrozen, measureHostBounds, drainBoundsQueue]
   );
 
   const scheduleBoundsSync = useCallback(
@@ -306,7 +390,31 @@ export function WorkspaceWindowView({
       window.clearTimeout(id);
     }
     retryTimersRef.current = [];
+    if (boundsRetryTimerRef.current !== null) {
+      window.clearTimeout(boundsRetryTimerRef.current);
+      boundsRetryTimerRef.current = null;
+    }
+    pendingBoundsRef.current = null;
+    boundsRetryCountRef.current = 0;
   }, []);
+
+  const supervisedNativeClose = useCallback(
+    async (genToken: number | undefined) => {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await webviewClose(win.id, genToken);
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+      console.error(`[WebView2] Supervised close failed for ${win.id} (gen=${genToken}):`, msg);
+      onNativeCloseErrorRef.current?.(genToken, msg);
+    },
+    [win.id]
+  );
 
   const performSpawn = useCallback(
     (gen: number, targetUrl: string) => {
@@ -338,15 +446,15 @@ export function WorkspaceWindowView({
             zOrder: bounds.zOrder,
           });
 
-          // Late ack after unmount or newer generation -> immediately destroy orphan handle! (P0-04)
+          // Late ack after unmount or newer generation -> immediately destroy exact orphan generation! (P0-04, R2-4)
           if (!mountedRef.current || lifecycleGenRef.current !== gen) {
-            await webviewClose(win.id).catch(() => {});
+            await supervisedNativeClose(res.generation);
             return;
           }
 
           if (res.ok) {
             spawnedRef.current = true;
-            activeBackendGenRef.current = res.generation ?? null;
+            setActiveBackendGen(res.generation ?? null);
             lastBoundsRef.current = null;
             scheduleBoundsSync(true);
             clearRetryTimers();
@@ -419,12 +527,15 @@ export function WorkspaceWindowView({
         cancelAnimationFrame(rafSyncRef.current);
         rafSyncRef.current = null;
       }
+      const closingGen = activeBackendGenRef.current ?? undefined;
       spawnedRef.current = false;
-      activeBackendGenRef.current = null;
+      setActiveBackendGen(null);
       lastBoundsRef.current = null;
-      // Serialize close AFTER any in-flight spawn so StrictMode unmount never leaks orphan handles
+      // Serialize generation-pinned close AFTER any in-flight spawn so StrictMode/profile switch never touches a newer handle!
       enqueueOp(async () => {
-        await webviewClose(win.id).catch(() => {});
+        if (closingGen !== undefined) {
+          await supervisedNativeClose(closingGen);
+        }
       });
     };
     // Only run on mount/unmount or switching between forex app & web URL
@@ -450,10 +561,11 @@ export function WorkspaceWindowView({
       setNavError(null);
       enqueueOp(async () => {
         try {
-          const res = await webviewFreeze(win.id);
+          const curGen = activeBackendGenRef.current ?? undefined;
+          const res = await webviewFreeze(win.id, curGen);
           if (!mountedRef.current || lifecycleGenRef.current !== gen) return;
           spawnedRef.current = false;
-          activeBackendGenRef.current = null;
+          setActiveBackendGen(null);
           if (res.lastUrl && !isBlockedNoiseUrl(res.lastUrl)) {
             setCurrentUrl(res.lastUrl);
           }
@@ -492,12 +604,13 @@ export function WorkspaceWindowView({
           });
 
           if (!mountedRef.current || lifecycleGenRef.current !== gen) {
-            await webviewClose(win.id).catch(() => {});
+            await supervisedNativeClose(unfreezeRes.generation);
             return;
           }
 
           if (unfreezeRes.ok) {
             spawnedRef.current = true;
+            setActiveBackendGen(unfreezeRes.generation ?? null);
             lastBoundsRef.current = null;
             scheduleBoundsSync(true);
             return;
@@ -515,13 +628,13 @@ export function WorkspaceWindowView({
           });
 
           if (!mountedRef.current || lifecycleGenRef.current !== gen) {
-            await webviewClose(win.id).catch(() => {});
+            await supervisedNativeClose(spawnRes.generation);
             return;
           }
 
           if (spawnRes.ok) {
             spawnedRef.current = true;
-            activeBackendGenRef.current = spawnRes.generation ?? null;
+            setActiveBackendGen(spawnRes.generation ?? null);
             lastBoundsRef.current = null;
             scheduleBoundsSync(true);
           } else {
@@ -672,7 +785,7 @@ export function WorkspaceWindowView({
   const handleGoBack = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isNative || win.isFrozen || !canGoBack) return;
-    webviewAction(win.id, 'back').catch((err) => {
+    webviewAction(win.id, 'back', activeBackendGenRef.current ?? undefined).catch((err) => {
       setNavError(err instanceof Error ? err.message : String(err));
     });
   };
@@ -680,7 +793,7 @@ export function WorkspaceWindowView({
   const handleGoForward = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isNative || win.isFrozen || !canGoForward) return;
-    webviewAction(win.id, 'forward').catch((err) => {
+    webviewAction(win.id, 'forward', activeBackendGenRef.current ?? undefined).catch((err) => {
       setNavError(err instanceof Error ? err.message : String(err));
     });
   };
@@ -699,7 +812,7 @@ export function WorkspaceWindowView({
       return;
     }
     const actionType = isLoading ? 'stop' : 'reload';
-    webviewAction(win.id, actionType)
+    webviewAction(win.id, actionType, activeBackendGenRef.current ?? undefined)
       .then(() => {
         if (actionType === 'stop') {
           setIsLoading(false);
@@ -732,7 +845,7 @@ export function WorkspaceWindowView({
         return;
       }
       setIsLoading(true);
-      webviewNavigate(win.id, target)
+      webviewNavigate(win.id, target, activeBackendGenRef.current ?? undefined)
         .then(() => {
           isInternalNavRef.current = false;
           setActiveSrc(target);

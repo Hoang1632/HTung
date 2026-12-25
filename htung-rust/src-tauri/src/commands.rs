@@ -63,10 +63,13 @@ pub struct FreezeResponse {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UnfreezeResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 #[tauri::command]
@@ -179,6 +182,7 @@ pub async fn webview_set_bounds(
     zoom_factor: Option<f64>,
     z_order: Option<i32>,
     suspend_when_hidden: Option<bool>,
+    generation: Option<u64>,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
     let mgr = Arc::clone(&wv_mgr);
@@ -194,6 +198,7 @@ pub async fn webview_set_bounds(
             zoom_factor,
             z_order,
             suspend_when_hidden,
+            generation,
         )
     })
     .await
@@ -208,10 +213,11 @@ pub async fn webview_navigate(
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
     url: String,
+    generation: Option<u64>,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
     let mgr = Arc::clone(&wv_mgr);
-    tokio::task::spawn_blocking(move || mgr.navigate(&app, &id, &url))
+    tokio::task::spawn_blocking(move || mgr.navigate(&app, &id, &url, generation))
         .await
         .map_err(|e| format!("webview_navigate task join error: {e}"))??;
     Ok(OkResponse { ok: true })
@@ -224,10 +230,11 @@ pub async fn webview_action(
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
     action: String,
+    generation: Option<u64>,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
     let mgr = Arc::clone(&wv_mgr);
-    tokio::task::spawn_blocking(move || mgr.action(&app, &id, &action))
+    tokio::task::spawn_blocking(move || mgr.action(&app, &id, &action, generation))
         .await
         .map_err(|e| format!("webview_action task join error: {e}"))??;
     Ok(OkResponse { ok: true })
@@ -239,10 +246,11 @@ pub async fn webview_freeze(
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
+    generation: Option<u64>,
 ) -> Result<FreezeResponse, String> {
     ensure_trusted_caller(&webview)?;
     let mgr = Arc::clone(&wv_mgr);
-    let last_url = tokio::task::spawn_blocking(move || mgr.freeze(&app, &id))
+    let last_url = tokio::task::spawn_blocking(move || mgr.freeze(&app, &id, generation))
         .await
         .map_err(|e| format!("webview_freeze task join error: {e}"))??;
     Ok(FreezeResponse { ok: true, last_url })
@@ -265,7 +273,7 @@ pub async fn webview_unfreeze(
 ) -> Result<UnfreezeResponse, String> {
     ensure_trusted_caller(&webview)?;
     let mgr = Arc::clone(&wv_mgr);
-    let url = tokio::task::spawn_blocking(move || {
+    let resumed = tokio::task::spawn_blocking(move || {
         mgr.unfreeze(
             &app,
             &id,
@@ -280,9 +288,14 @@ pub async fn webview_unfreeze(
     })
     .await
     .map_err(|e| format!("webview_unfreeze task join error: {e}"))??;
+    let (url, generation) = match resumed {
+        Some((u, g)) => (Some(u), Some(g)),
+        None => (None, None),
+    };
     Ok(UnfreezeResponse {
         ok: url.is_some(),
         url,
+        generation,
     })
 }
 
@@ -292,10 +305,11 @@ pub async fn webview_close(
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
+    generation: Option<u64>,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
     let mgr = Arc::clone(&wv_mgr);
-    tokio::task::spawn_blocking(move || mgr.close(&app, &id))
+    tokio::task::spawn_blocking(move || mgr.close(&app, &id, generation))
         .await
         .map_err(|e| format!("webview_close task join error: {e}"))??;
     Ok(OkResponse { ok: true })

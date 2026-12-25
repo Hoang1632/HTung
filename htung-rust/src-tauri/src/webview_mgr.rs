@@ -4,9 +4,16 @@
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::webview::{PageLoadEvent, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl};
+
+static GLOBAL_WEBVIEW_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_global_generation() -> u64 {
+    GLOBAL_WEBVIEW_GEN.fetch_add(1, Ordering::SeqCst)
+}
 
 pub const CHROME_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -282,7 +289,7 @@ impl WebviewManager {
         &self.persist_dir
     }
 
-    /// Collision-free deterministic label for any window ID.
+    /// Collision-free deterministic base label for any window ID.
     pub fn label_for(id: &str) -> String {
         let prefix: String = id
             .chars()
@@ -297,6 +304,24 @@ impl WebviewManager {
             .collect();
         let hash = fnv1a_64(id);
         format!("wv-{prefix}-{hash:016x}")
+    }
+
+    /// Globally unique, non-reusable OS webview label pinned to a monotonic generation token (R2-4).
+    /// Prevents late close/freeze/reap from an older mount or profile from ever colliding with a newer handle.
+    pub fn label_for_generation(id: &str, generation: u64) -> String {
+        let prefix: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(18)
+            .collect();
+        let hash = fnv1a_64(id);
+        format!("wv-{prefix}-{hash:012x}-g{generation}")
     }
 
     /// [QA-04] Case-insensitive blocklist for rogue Web3/OAuth hidden widget redirects.
@@ -428,40 +453,41 @@ impl WebviewManager {
         Self::validate_bounds(x, y, width, height)?;
         let parsed = Self::parse_safe_http_url(url)?;
         let safe_zoom = Self::sanitize_zoom(zoom_factor);
-        let label = Self::label_for(id);
         let normalized_url = parsed.to_string();
         let target_z = z_order.unwrap_or(1);
 
-        // Allocate a new generation & mark Creating under lock BEFORE touching OS handles
-        let my_gen = {
+        // Allocate a globally monotonic non-reusable generation & unique per-generation label (R2-4)
+        let my_gen = next_global_generation();
+        let label = Self::label_for_generation(id, my_gen);
+
+        let previous_label: Option<String> = {
             let mut map = self.entries.lock().map_err(|_| "webview lock poisoned")?;
-            let next_gen = map.get(id).map(|e| e.generation + 1).unwrap_or(1);
-            if let Some(existing_meta) = map.get_mut(id) {
-                existing_meta.generation = next_gen;
-                existing_meta.last_url = normalized_url.clone();
-                existing_meta.phase = WebviewPhase::Creating;
-                existing_meta.z_order = target_z;
-                if let Some(z) = safe_zoom {
-                    existing_meta.zoom_factor = z;
-                }
-            } else {
-                map.insert(
-                    id.to_string(),
-                    ManagedWebview {
-                        label: label.clone(),
-                        last_url: normalized_url.clone(),
-                        phase: WebviewPhase::Creating,
-                        generation: next_gen,
-                        zoom_factor: safe_zoom.unwrap_or(1.0),
-                        z_order: target_z,
-                        visible: true,
-                    },
-                );
-            }
-            next_gen
+            let prev_lbl = map.get(id).map(|e| e.label.clone());
+            map.insert(
+                id.to_string(),
+                ManagedWebview {
+                    label: label.clone(),
+                    last_url: normalized_url.clone(),
+                    phase: WebviewPhase::Creating,
+                    generation: my_gen,
+                    zoom_factor: safe_zoom.unwrap_or(1.0),
+                    z_order: target_z,
+                    visible: true,
+                },
+            );
+            prev_lbl
         };
 
-        // [QA-02] Reuse existing child webview and navigate if target URL changed
+        // Close any superseded OS handle for this logical id so callbacks never leak stale generations
+        if let Some(old_lbl) = previous_label {
+            if old_lbl != label {
+                if let Some(old_wv) = app.get_webview(&old_lbl) {
+                    let _ = old_wv.close();
+                }
+            }
+        }
+
+        // Reuse check (defensive; unique per-generation labels won't collide)
         if let Some(existing) = app.get_webview(&label) {
             let needs_nav = match existing.url() {
                 Ok(curr) => curr.as_str() != parsed.as_str(),
@@ -485,8 +511,6 @@ impl WebviewManager {
             if let Some(z) = safe_zoom {
                 let _ = existing.set_zoom(z);
             }
-
-            // Guard against concurrent close/freeze while we were updating
             let still_valid = {
                 let mut map = self.entries.lock().map_err(|_| "webview lock poisoned")?;
                 if let Some(meta) = map.get_mut(id) {
@@ -611,6 +635,24 @@ impl WebviewManager {
         Ok(my_gen)
     }
 
+    /// Resolve the active OS label for `(id, expected_generation)`.
+    /// Strictly rejects stale generation tokens so older mounts/profiles cannot mutate a newer handle.
+    fn resolve_label_checked(&self, id: &str, expected_generation: Option<u64>) -> Result<(String, u64), String> {
+        let map = self.entries.lock().map_err(|_| "webview lock poisoned")?;
+        let meta = map
+            .get(id)
+            .ok_or_else(|| format!("Webview entry not found for id={id}"))?;
+        if let Some(exp) = expected_generation {
+            if meta.generation != exp {
+                return Err(format!(
+                    "Stale webview generation for id={id} (expected={exp}, current={})",
+                    meta.generation
+                ));
+            }
+        }
+        Ok((meta.label.clone(), meta.generation))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_bounds(
         &self,
@@ -624,14 +666,15 @@ impl WebviewManager {
         zoom_factor: Option<f64>,
         z_order: Option<i32>,
         suspend_when_hidden: Option<bool>,
+        expected_generation: Option<u64>,
     ) -> Result<(), String> {
         Self::validate_bounds(x, y, width, height)?;
         let safe_zoom = Self::sanitize_zoom(zoom_factor);
-        let label = Self::label_for(id);
+        let (label, active_gen) = self.resolve_label_checked(id, expected_generation)?;
 
         let wv = app
             .get_webview(&label)
-            .ok_or_else(|| format!("Webview handle not found for id={id}"))?;
+            .ok_or_else(|| format!("Webview handle not found for id={id} (gen={active_gen})"))?;
 
         let mut z_changed = false;
         let mut vis_changed = false;
@@ -644,10 +687,12 @@ impl WebviewManager {
                 .map_err(|e| format!("set_size failed: {e}"))?;
             wv.show().map_err(|e| format!("show failed: {e}"))?;
 
-            // [QA-07 & QA-08] Only call set_zoom when delta > epsilon and persist meta.zoom_factor
             if let Some(z) = safe_zoom {
                 let should_update = if let Ok(mut map) = self.entries.lock() {
                     if let Some(meta) = map.get_mut(id) {
+                        if meta.generation != active_gen {
+                            return Err("Webview superseded during set_bounds".to_string());
+                        }
                         if let Some(zo) = z_order {
                             if meta.z_order != zo {
                                 meta.z_order = zo;
@@ -666,16 +711,19 @@ impl WebviewManager {
                             false
                         }
                     } else {
-                        true
+                        false
                     }
                 } else {
-                    true
+                    false
                 };
                 if should_update {
                     let _ = wv.set_zoom(z);
                 }
             } else if let Ok(mut map) = self.entries.lock() {
                 if let Some(meta) = map.get_mut(id) {
+                    if meta.generation != active_gen {
+                        return Err("Webview superseded during set_bounds".to_string());
+                    }
                     if let Some(zo) = z_order {
                         if meta.z_order != zo {
                             meta.z_order = zo;
@@ -700,9 +748,11 @@ impl WebviewManager {
             }
             if let Ok(mut map) = self.entries.lock() {
                 if let Some(meta) = map.get_mut(id) {
-                    meta.visible = false;
-                    if meta.phase == WebviewPhase::Active {
-                        meta.phase = WebviewPhase::Hidden;
+                    if meta.generation == active_gen {
+                        meta.visible = false;
+                        if meta.phase == WebviewPhase::Active {
+                            meta.phase = WebviewPhase::Hidden;
+                        }
                     }
                 }
             }
@@ -710,9 +760,15 @@ impl WebviewManager {
         Ok(())
     }
 
-    pub fn navigate(&self, app: &AppHandle, id: &str, url: &str) -> Result<(), String> {
+    pub fn navigate(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        url: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), String> {
         let parsed = Self::parse_safe_http_url(url)?;
-        let label = Self::label_for(id);
+        let (label, active_gen) = self.resolve_label_checked(id, expected_generation)?;
         let wv = app
             .get_webview(&label)
             .ok_or_else(|| format!("Webview handle not found for id={id}"))?;
@@ -720,13 +776,21 @@ impl WebviewManager {
             .map_err(|e| format!("navigate failed: {e}"))?;
         if let Ok(mut map) = self.entries.lock() {
             if let Some(meta) = map.get_mut(id) {
-                meta.last_url = parsed.to_string();
+                if meta.generation == active_gen {
+                    meta.last_url = parsed.to_string();
+                }
             }
         }
         Ok(())
     }
 
-    pub fn action(&self, app: &AppHandle, id: &str, action: &str) -> Result<(), String> {
+    pub fn action(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        action: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), String> {
         // [QA-09] Validate action BEFORE webview lookup so bogus actions always error
         let js = match action {
             "back" => "window.history.back()",
@@ -735,7 +799,7 @@ impl WebviewManager {
             "stop" => "window.stop()",
             _ => return Err(format!("Unsupported action: {action}")),
         };
-        let label = Self::label_for(id);
+        let (label, _active_gen) = self.resolve_label_checked(id, expected_generation)?;
         let wv = app
             .get_webview(&label)
             .ok_or_else(|| format!("Webview handle not found for id={id}"))?;
@@ -744,30 +808,41 @@ impl WebviewManager {
     }
 
     /// Smart RAM Hibernation: destroys the native child WebView2 process while remembering its URL.
-    pub fn freeze(&self, app: &AppHandle, id: &str) -> Result<Option<String>, String> {
-        let label = Self::label_for(id);
-
-        // Advance generation & mark Freezing so any in-flight spawn will self-destruct
-        let freeze_gen = {
+    pub fn freeze(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<Option<String>, String> {
+        let freeze_gen = next_global_generation();
+        let target_label: Option<String> = {
             let mut map = self.entries.lock().map_err(|_| "webview lock poisoned")?;
             if let Some(meta) = map.get_mut(id) {
-                meta.generation += 1;
+                if let Some(exp) = expected_generation {
+                    if meta.generation != exp {
+                        return Ok(None);
+                    }
+                }
+                let lbl = meta.label.clone();
+                meta.generation = freeze_gen;
                 meta.phase = WebviewPhase::Freezing;
                 meta.visible = false;
-                meta.generation
+                Some(lbl)
             } else {
-                0
+                None
             }
         };
 
         let mut last_url = None;
-        if let Some(wv) = app.get_webview(&label) {
-            if let Ok(curr) = wv.url() {
-                if curr.scheme() == "http" || curr.scheme() == "https" {
-                    last_url = Some(curr.to_string());
+        if let Some(label) = target_label {
+            if let Some(wv) = app.get_webview(&label) {
+                if let Ok(curr) = wv.url() {
+                    if curr.scheme() == "http" || curr.scheme() == "https" {
+                        last_url = Some(curr.to_string());
+                    }
                 }
+                wv.close().map_err(|e| format!("freeze close failed: {e}"))?;
             }
-            wv.close().map_err(|e| format!("freeze close failed: {e}"))?;
         }
 
         if let Ok(mut map) = self.entries.lock() {
@@ -786,7 +861,7 @@ impl WebviewManager {
         Ok(last_url)
     }
 
-    /// [QA-03] Unfreeze a hibernated webview. Supports optional `fallback_url` for cold-start frozen windows.
+    /// [QA-03 & R2-4] Unfreeze a hibernated webview, returning `(url, new_generation)`.
     #[allow(clippy::too_many_arguments)]
     pub fn unfreeze(
         &self,
@@ -799,7 +874,7 @@ impl WebviewManager {
         zoom_factor: Option<f64>,
         fallback_url: Option<&str>,
         z_order: Option<i32>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, u64)>, String> {
         let target = {
             let mut map = self.entries.lock().map_err(|_| "lock poisoned")?;
             if let Some(m) = map.get_mut(id) {
@@ -811,7 +886,7 @@ impl WebviewManager {
         };
 
         if let Some((url, saved_zoom, saved_z)) = target {
-            self.spawn(
+            let new_gen = self.spawn(
                 app,
                 id,
                 &url,
@@ -822,85 +897,140 @@ impl WebviewManager {
                 zoom_factor.or(Some(saved_zoom)),
                 z_order.or(Some(saved_z)),
             )?;
-            Ok(Some(url))
+            Ok(Some((url, new_gen)))
         } else if let Some(fb) = fallback_url {
-            self.spawn(app, id, fb, x, y, width, height, zoom_factor, z_order)?;
-            Ok(Some(fb.to_string()))
+            let new_gen = self.spawn(app, id, fb, x, y, width, height, zoom_factor, z_order)?;
+            Ok(Some((fb.to_string(), new_gen)))
         } else {
             Ok(None)
         }
     }
 
-    pub fn close(&self, app: &AppHandle, id: &str) -> Result<(), String> {
-        let label = Self::label_for(id);
+    /// Generation-pinned close (R2-4):
+    /// Stale close from an older profile/mount ONLY closes the stale OS label and NEVER touches a newer handle.
+    pub fn close(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), String> {
+        let close_gen = next_global_generation();
 
-        // Advance generation & mark Closing BEFORE closing OS handle so concurrent spawn/unfreeze aborts
-        let close_gen = {
+        enum CloseTarget {
+            Current { label: String },
+            StaleOnly { label: String },
+            Missing,
+        }
+
+        let target = {
             let mut map = self.entries.lock().map_err(|_| "webview lock poisoned")?;
-            if let Some(meta) = map.get_mut(id) {
-                meta.generation += 1;
-                meta.phase = WebviewPhase::Closing;
-                meta.visible = false;
-                meta.generation
-            } else {
-                0
+            match map.get_mut(id) {
+                Some(meta) => {
+                    if let Some(exp) = expected_generation {
+                        if meta.generation != exp {
+                            CloseTarget::StaleOnly {
+                                label: Self::label_for_generation(id, exp),
+                            }
+                        } else {
+                            let lbl = meta.label.clone();
+                            meta.generation = close_gen;
+                            meta.phase = WebviewPhase::Closing;
+                            meta.visible = false;
+                            CloseTarget::Current { label: lbl }
+                        }
+                    } else {
+                        let lbl = meta.label.clone();
+                        meta.generation = close_gen;
+                        meta.phase = WebviewPhase::Closing;
+                        meta.visible = false;
+                        CloseTarget::Current { label: lbl }
+                    }
+                }
+                None => {
+                    if let Some(exp) = expected_generation {
+                        CloseTarget::StaleOnly {
+                            label: Self::label_for_generation(id, exp),
+                        }
+                    } else {
+                        CloseTarget::Missing
+                    }
+                }
             }
         };
 
-        if let Some(wv) = app.get_webview(&label) {
-            if let Err(e) = wv.close() {
-                // Do NOT remove entry if OS close failed!
+        match target {
+            CloseTarget::Missing => Ok(()),
+            CloseTarget::StaleOnly { label } => {
+                if let Some(wv) = app.get_webview(&label) {
+                    wv.close()
+                        .map_err(|e| format!("stale webview close failed: {e}"))?;
+                }
+                Ok(())
+            }
+            CloseTarget::Current { label } => {
+                if let Some(wv) = app.get_webview(&label) {
+                    if let Err(e) = wv.close() {
+                        if let Ok(mut map) = self.entries.lock() {
+                            if let Some(meta) = map.get_mut(id) {
+                                if meta.generation == close_gen {
+                                    meta.phase = WebviewPhase::Error;
+                                }
+                            }
+                        }
+                        return Err(format!("webview close failed: {e}"));
+                    }
+                }
+
                 if let Ok(mut map) = self.entries.lock() {
-                    if let Some(meta) = map.get_mut(id) {
+                    if let Some(meta) = map.get(id) {
                         if meta.generation == close_gen {
-                            meta.phase = WebviewPhase::Error;
+                            map.remove(id);
                         }
                     }
                 }
-                return Err(format!("webview close failed: {e}"));
+                Ok(())
             }
         }
-
-        if let Ok(mut map) = self.entries.lock() {
-            if let Some(meta) = map.get(id) {
-                if meta.generation == close_gen {
-                    map.remove(id);
-                }
-            }
-        }
-        Ok(())
     }
 
-    /// Reap any webview STILL marked Frozen with matching generation (race-safe).
+    /// Race-free reaper (R2-4): atomically claims Frozen entries under lock before closing their unique OS labels.
     pub fn reap_frozen_webviews(&self, app: &AppHandle) -> usize {
-        let mut count = 0;
-        let candidates: Vec<(String, String, u64)> = match self.entries.lock() {
-            Ok(map) => map
-                .iter()
-                .filter(|(_, m)| m.phase == WebviewPhase::Frozen)
-                .map(|(id, m)| (id.clone(), m.label.clone(), m.generation))
-                .collect(),
+        let claimed: Vec<(String, String, u64)> = match self.entries.lock() {
+            Ok(mut map) => {
+                let mut out = Vec::new();
+                for (id, meta) in map.iter_mut() {
+                    if meta.phase == WebviewPhase::Frozen {
+                        let reap_gen = next_global_generation();
+                        let old_label = meta.label.clone();
+                        meta.phase = WebviewPhase::Closing;
+                        meta.generation = reap_gen;
+                        out.push((id.clone(), old_label, reap_gen));
+                    }
+                }
+                out
+            }
             Err(_) => Vec::new(),
         };
 
-        for (id, label, expected_gen) in candidates {
-            // Re-verify phase AND generation immediately before touching OS handle
-            let still_frozen = self
-                .entries
-                .lock()
-                .ok()
-                .and_then(|map| {
-                    map.get(&id)
-                        .map(|m| m.phase == WebviewPhase::Frozen && m.generation == expected_gen)
-                })
-                .unwrap_or(false);
-
-            if !still_frozen {
-                continue;
-            }
-            if let Some(wv) = app.get_webview(&label) {
+        let mut count = 0;
+        for (id, old_label, reap_gen) in claimed {
+            let mut closed_ok = true;
+            if let Some(wv) = app.get_webview(&old_label) {
                 if wv.close().is_ok() {
                     count += 1;
+                } else {
+                    closed_ok = false;
+                }
+            }
+            if let Ok(mut map) = self.entries.lock() {
+                if let Some(meta) = map.get_mut(&id) {
+                    if meta.generation == reap_gen {
+                        meta.phase = if closed_ok {
+                            WebviewPhase::Frozen
+                        } else {
+                            WebviewPhase::Error
+                        };
+                    }
                 }
             }
         }
@@ -994,5 +1124,49 @@ mod tests {
         assert!(!redacted.contains("secret123"));
         assert!(!redacted.contains("access_token"));
         assert!(redacted.contains("https://example.com/auth"));
+    }
+
+    #[test]
+    fn global_generations_are_monotonic_and_generation_labels_never_collide() {
+        let g1 = next_global_generation();
+        let g2 = next_global_generation();
+        let g3 = next_global_generation();
+        assert!(g2 > g1 && g3 > g2);
+        // Same logical window ID (e.g. preset "1" across Profile A -> Profile B) gets distinct OS labels
+        assert_ne!(
+            WebviewManager::label_for_generation("1", g1),
+            WebviewManager::label_for_generation("1", g2)
+        );
+    }
+
+    #[test]
+    fn resolve_label_checked_rejects_stale_generation_tokens() {
+        let tmp = std::env::temp_dir().join(format!("htung_wv_mgr_test_{}", std::process::id()));
+        let mgr = WebviewManager::new(tmp.clone());
+        let g_old = next_global_generation();
+        let g_new = next_global_generation();
+        {
+            let mut map = mgr.entries.lock().unwrap();
+            map.insert(
+                "1".to_string(),
+                ManagedWebview {
+                    label: WebviewManager::label_for_generation("1", g_new),
+                    last_url: "https://example.com/".to_string(),
+                    phase: WebviewPhase::Active,
+                    generation: g_new,
+                    zoom_factor: 1.0,
+                    z_order: 1,
+                    visible: true,
+                },
+            );
+        }
+
+        // Stale generation from previous profile/mount MUST be rejected
+        assert!(mgr.resolve_label_checked("1", Some(g_old)).is_err());
+        // Current generation resolves exact OS label
+        let (lbl, gen) = mgr.resolve_label_checked("1", Some(g_new)).expect("matching generation");
+        assert_eq!(gen, g_new);
+        assert_eq!(lbl, WebviewManager::label_for_generation("1", g_new));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

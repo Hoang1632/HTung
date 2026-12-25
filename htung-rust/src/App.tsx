@@ -30,6 +30,7 @@ import {
   isTauriRuntime,
   loadWorkspace,
   saveWorkspace,
+  webviewClose,
 } from './core/bridge/tauriBridge';
 
 const INITIAL_WINDOWS: WorkspaceWindow[] = [
@@ -50,6 +51,10 @@ function App() {
   const [isWindowManagerOpen, setIsWindowManagerOpen] = useState(false);
   const [dockToast, setDockToast] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
   const [windowStatuses, setWindowStatuses] = useState<Record<string, { status: string; error?: string }>>({});
+  const [closeTombstones, setCloseTombstones] = useState<
+    Array<{ id: string; generation?: number; url: string; error: string }>
+  >([]);
+  const nativeGensRef = useRef<Record<string, number>>({});
   const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving' | 'error' | 'corrupt'>('saved');
   const [saveError, setSaveError] = useState<string | null>(null);
   const revisionRef = useRef<number>(0);
@@ -327,7 +332,43 @@ function App() {
     );
   };
 
-  const closeWindow = (id: string) => {
+  // [R2-4] Supervised native close: xác nhận native handle biến mất trước khi xóa khỏi UI;
+  // nếu OS close lỗi sau retry, giữ tombstone phục hồi trong menu Quản lý cửa sổ để không bao giờ để lại handle mồ côi.
+  const closeWindow = async (id: string) => {
+    const targetWin = windows.find((w) => w.id === id);
+    const activeGen = nativeGensRef.current[id];
+
+    if (
+      isTauriRuntime() &&
+      targetWin &&
+      targetWin.url !== 'app://forex-calendar' &&
+      !targetWin.isFrozen &&
+      activeGen !== undefined
+    ) {
+      let closeErr: string | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await webviewClose(id, activeGen);
+          closeErr = null;
+          break;
+        } catch (err) {
+          closeErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (closeErr) {
+        setCloseTombstones((prev) => {
+          const filtered = prev.filter((t) => !(t.id === id && t.generation === activeGen));
+          return [...filtered, { id, generation: activeGen, url: targetWin.url, error: closeErr! }];
+        });
+        showToast(
+          `Đóng WebView2 thất bại (${closeErr}). Đã giữ mục khôi phục trong menu "Cửa sổ" để thử đóng lại.`,
+          'error'
+        );
+        return;
+      }
+      delete nativeGensRef.current[id];
+    }
+
     // [P0-03] Dọn sạch mọi trạng thái hold/ready/drag/swap liên quan cửa sổ vừa đóng
     if (holdingWinId === id) cancelHoldTimer();
     if (ejectReadyWinId === id) setEjectReadyWinId(null);
@@ -346,6 +387,7 @@ function App() {
       delete next[id];
       return next;
     });
+    setCloseTombstones((prev) => prev.filter((t) => t.id !== id));
     setWindows((prev) => prev.filter((w) => w.id !== id));
     setBubbleGroup((prev) => {
       const next = prev.windowIds.filter((wId) => wId !== id);
@@ -355,6 +397,31 @@ function App() {
         isActive: next.length > 0 ? prev.isActive : false,
       };
     });
+  };
+
+  const retryCloseTombstone = async (tomb: {
+    id: string;
+    generation?: number;
+    url: string;
+    error: string;
+  }) => {
+    try {
+      await webviewClose(tomb.id, tomb.generation);
+      delete nativeGensRef.current[tomb.id];
+      setCloseTombstones((prev) =>
+        prev.filter((t) => !(t.id === tomb.id && t.generation === tomb.generation))
+      );
+      setWindows((prev) => prev.filter((w) => w.id !== tomb.id));
+      showToast('Đã đóng sạch WebView2 lỗi trước đó.', 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCloseTombstones((prev) =>
+        prev.map((t) =>
+          t.id === tomb.id && t.generation === tomb.generation ? { ...t, error: msg } : t
+        )
+      );
+      showToast(`Thử đóng lại vẫn lỗi: ${msg}`, 'error');
+    }
   };
 
   // Gom các cửa sổ vào cụm Bong bóng nổi và tự chia lưới cân đối (Mặc định: Vuông 1:1 với 2 Cửa Sổ Lớn)
@@ -1769,7 +1836,7 @@ function App() {
 
             return (
             <Rnd
-              key={win.id}
+              key={`${currentUser}:${win.id}`}
               className={`workspace-window-rnd ${win.id === swapTargetId ? 'window-swap-target' : ''} ${win.id === draggingWinId ? 'window-is-dragging-bubble' : ''} ${win.id === ejectReadyWinId ? 'window-eject-ready' : ''} ${win.id === injectReadyWinId ? 'window-inject-ready' : ''}`}
               default={{
                 x: win.x,
@@ -1838,6 +1905,19 @@ function App() {
                       return prev;
                     }
                     return { ...prev, [win.id]: { status, error: errorMsg } };
+                  });
+                }}
+                onNativeGenChange={(gen) => {
+                  if (gen === null) {
+                    delete nativeGensRef.current[win.id];
+                  } else {
+                    nativeGensRef.current[win.id] = gen;
+                  }
+                }}
+                onNativeCloseError={(gen, errorMsg) => {
+                  setCloseTombstones((prev) => {
+                    const filtered = prev.filter((t) => !(t.id === win.id && t.generation === gen));
+                    return [...filtered, { id: win.id, generation: gen, url: win.url, error: errorMsg }];
                   });
                 }}
                 onToggleAutoScale={() => toggleAutoScale(win.id)}
@@ -2189,6 +2269,34 @@ function App() {
                 </div>
               </div>
               <div className="wm-list">
+                {closeTombstones.length > 0 && (
+                  <div style={{ padding: '6px 8px', borderBottom: '1px solid rgba(239,68,68,0.35)', background: 'rgba(239,68,68,0.12)' }}>
+                    <div style={{ fontSize: 10.5, fontWeight: 700, color: '#fca5a5', marginBottom: 4 }}>
+                      ⚠️ WebView chưa đóng hẳn ({closeTombstones.length})
+                    </div>
+                    {closeTombstones.map((tomb) => (
+                      <div key={`${tomb.id}-${tomb.generation ?? 'na'}`} className="wm-item">
+                        <div className="wm-item-info">
+                          <span className="wm-item-domain" title={tomb.error}>
+                            {tomb.url}
+                          </span>
+                          <div className="wm-item-meta">
+                            <span className="wm-pill error">{tomb.error}</span>
+                          </div>
+                        </div>
+                        <div className="wm-item-actions">
+                          <button
+                            type="button"
+                            className="wm-act-btn danger"
+                            onClick={() => retryCloseTombstone(tomb)}
+                          >
+                            Thử đóng lại
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {windows.length === 0 ? (
                   <div className="wm-empty">Không có cửa sổ nào đang mở.</div>
                 ) : (

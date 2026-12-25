@@ -96,6 +96,7 @@ export interface WebviewSetBoundsArgs {
   zoomFactor?: number;
   zOrder?: number;
   suspendWhenHidden?: boolean;
+  generation?: number;
 }
 
 export interface WebviewUnfreezeArgs {
@@ -223,37 +224,43 @@ export async function webviewSetBounds(
 
 export async function webviewNavigate(
   id: string,
-  url: string
+  url: string,
+  generation?: number
 ): Promise<{ ok: boolean }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean }>('webview_navigate', { id, url });
+  return invoke<{ ok: boolean }>('webview_navigate', { id, url, generation });
 }
 
 export async function webviewAction(
   id: string,
-  action: WebviewActionType
+  action: WebviewActionType,
+  generation?: number
 ): Promise<{ ok: boolean }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean }>('webview_action', { id, action });
+  return invoke<{ ok: boolean }>('webview_action', { id, action, generation });
 }
 
 export async function webviewFreeze(
-  id: string
+  id: string,
+  generation?: number
 ): Promise<{ ok: boolean; lastUrl?: string }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean; lastUrl?: string }>('webview_freeze', { id });
+  return invoke<{ ok: boolean; lastUrl?: string }>('webview_freeze', { id, generation });
 }
 
 export async function webviewUnfreeze(
   args: WebviewUnfreezeArgs
-): Promise<{ ok: boolean; url?: string }> {
+): Promise<{ ok: boolean; url?: string; generation?: number }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean; url?: string }>('webview_unfreeze', { ...args });
+  return invoke<{ ok: boolean; url?: string; generation?: number }>('webview_unfreeze', { ...args });
 }
 
-export async function webviewClose(id: string): Promise<{ ok: boolean }> {
+export async function webviewClose(
+  id: string,
+  generation?: number
+): Promise<{ ok: boolean }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean }>('webview_close', { id });
+  return invoke<{ ok: boolean }>('webview_close', { id, generation });
 }
 
 // ============================================================================
