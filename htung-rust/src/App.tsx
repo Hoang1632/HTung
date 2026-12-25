@@ -23,6 +23,7 @@ import {
   normalizeAndValidateUrl,
   placeNewWindow,
   rectsOverlap,
+  separateExactOverlappingWindows,
 } from './core/window/windowPlacement';
 import {
   cleanMemory,
@@ -185,7 +186,38 @@ function App() {
     [windows, zoom, setZoom, setPan]
   );
 
-  // Fit Home thông minh theo vùng khả dụng mà KHÔNG ghi đè tọa độ world (P0-02)
+  // [R2-2.1] Chỉ zoom canvas khi wheel thực sự ở vùng nền workspace (KHÔNG zoom khi cuộn popover/modal/dock/danh sách cuộn)
+  const handleCanvasWheel = useCallback(
+    (e: React.WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        if (
+          target.closest(
+            '[role="dialog"], .window-manager-popover, .settings-overlay, .dock-wrapper, .left-sidebar-dock, .music-card-widget, .ff-app, .dock-toast-banner'
+          )
+        ) {
+          return;
+        }
+        // Bảo vệ mọi vùng có thanh cuộn dọc hợp lệ để không làm giật zoom nền
+        let node: HTMLElement | null = target;
+        while (node && !node.classList.contains('viewport')) {
+          const style = window.getComputedStyle(node);
+          const overflowY = style.overflowY;
+          if (
+            (overflowY === 'auto' || overflowY === 'scroll') &&
+            node.scrollHeight > node.clientHeight + 2
+          ) {
+            return;
+          }
+          node = node.parentElement;
+        }
+      }
+      handleWheel(e);
+    },
+    [handleWheel]
+  );
+
+  // Fit Home thông minh theo vùng khả dụng mà KHÔNG ghi đè tọa độ world (P0-02, R2-2.2)
   const fitViewportToWindows = useCallback(
     (targetList: WorkspaceWindow[], hasBubbleHeader = true) => {
       const next = computeFitViewport({
@@ -194,9 +226,15 @@ function App() {
         safeInsets: DEFAULT_SAFE_INSETS,
         bubbleHeaderAllowance: hasBubbleHeader ? 42 : 12,
       });
-      resetView(next);
+      resetView({ zoom: next.zoom, pan: next.pan });
+      if (!next.fitComplete && next.offscreenCount > 0) {
+        showToast(
+          `Các cửa sổ trải quá rộng để hiển thị cùng lúc — đã Focus vào 1 cửa sổ. Mở "Cửa sổ (${windows.length})" để Focus/Đóng ${next.offscreenCount} ô còn lại.`,
+          'info'
+        );
+      }
     },
-    [resetView]
+    [resetView, showToast, windows.length]
   );
 
   const [bubbleGroup, setBubbleGroup] = useState<{
@@ -1508,7 +1546,7 @@ function App() {
   return (
     <div
       className={`viewport ${isPanning || selectedTool === 'pan' ? 'panning' : ''} ${ecoMode ? 'eco-mode' : ''}`}
-      onWheel={handleWheel}
+      onWheel={handleCanvasWheel}
       onMouseDown={handlePanStart}
       style={
         {
@@ -1872,7 +1910,11 @@ function App() {
       />
 
       {/* THANH CÔNG CỤ DỌC BÊN TRÁI (LEFT SIDEBAR DOCK - MONOCHROMATIC BO GÓC NHẸ) */}
-      <div className="left-sidebar-dock" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="left-sidebar-dock"
+        onMouseDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
+      >
         <button 
           type="button"
           className={`sidebar-btn ${selectedTool === 'select' ? 'active' : ''}`} 
@@ -1977,7 +2019,11 @@ function App() {
       </div>
 
       {/* THANH DOCK NẰM TRÊN CÙNG */}
-      <div className="dock-wrapper" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="dock-wrapper"
+        onMouseDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
+      >
         <div className="dock-bar">
         
         {/* Workspace Canvas Tag - Bare typography without frame */}
@@ -2011,10 +2057,31 @@ function App() {
           </button>
 
           {isWindowManagerOpen && (
-            <div className="window-manager-popover" role="dialog" aria-label="Danh sách cửa sổ">
+            <div
+              className="window-manager-popover"
+              role="dialog"
+              aria-label="Danh sách cửa sổ"
+              onWheel={(e) => e.stopPropagation()}
+            >
               <div className="wm-header">
                 <span>QUẢN LÝ CỬA SỔ ({windows.length})</span>
                 <div className="wm-header-actions">
+                  <button
+                    type="button"
+                    className="wm-mini-btn"
+                    title="Chỉ tách nhẹ các cửa sổ có tọa độ chồng khít nhau (không thay đổi cửa sổ khác)"
+                    onClick={() => {
+                      const res = separateExactOverlappingWindows(windows);
+                      if (res.movedCount > 0) {
+                        setWindows(res.windows);
+                        showToast(`Đã tách nhẹ ${res.movedCount} cửa sổ bị chồng khít nhau.`, 'info');
+                      } else {
+                        showToast('Không có cửa sổ nào bị chồng khít tọa độ.', 'info');
+                      }
+                    }}
+                  >
+                    Tách ô chồng
+                  </button>
                   {bubbleGroup.isActive && memberWindows.length > 0 && (
                     <button
                       type="button"

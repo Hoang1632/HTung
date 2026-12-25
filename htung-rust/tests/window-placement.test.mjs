@@ -163,3 +163,80 @@ test('P1-11: Unified URL validator normalizes safe URLs and rejects javascript:,
   assert.equal(normalizeAndValidateUrl('https://AUTH.PRIVY.IO/api/EMBEDDED-WALLETS').ok, false);
   assert.equal(normalizeAndValidateUrl('   ').ok, false);
 });
+
+test('R2-2.2: Home Fit with far-apart windows (0,0) and (10000,6000) reports fitComplete=false, focuses 1 window cleanly inside viewport & never mutates world coords', () => {
+  const list = [
+    { id: 'a', x: 0, y: 0, width: 520, height: 400, zIndex: 1 },
+    { id: 'b', x: 10000, y: 6000, width: 520, height: 400, zIndex: 2 },
+  ];
+  const snapshot = JSON.stringify(list);
+  const screenSize = { width: 1363, height: 936 };
+
+  const fitted = computeFitViewport({
+    targetWindows: list,
+    screenSize,
+    safeInsets: DEFAULT_SAFE_INSETS,
+    bubbleHeaderAllowance: 42,
+  });
+
+  // Must NEVER mutate world coordinates
+  assert.equal(JSON.stringify(list), snapshot);
+  // Must honestly report cannot fit both simultaneously
+  assert.equal(fitted.fitComplete, false);
+  assert.equal(fitted.offscreenCount, 1);
+  assert.equal(fitted.focusedWindowId, 'b');
+
+  // Focused window MUST be completely reachable (NOT both offscreen!)
+  const focusedWin = list.find((w) => w.id === fitted.focusedWindowId);
+  assert.equal(isWindowOffscreen(focusedWin, fitted, screenSize, DEFAULT_SAFE_INSETS), false);
+});
+
+test('R2-2.3: Focus on large window (2100x1400) at 1024x768 from zoom=0.2 NEVER exceeds fitZoom & keeps header + close button strictly inside usable viewport', () => {
+  const hugeWin = { id: 'huge', x: 100, y: 100, width: 2100, height: 1400, zIndex: 1 };
+  const screenSize = { width: 1024, height: 768 };
+
+  const focused = computeFocusWindowViewport(hugeWin, screenSize, 0.2, DEFAULT_SAFE_INSETS);
+  const screenRect = windowToScreenRect(hugeWin, focused);
+
+  assert.ok(focused.zoom < 0.55, `Zoom must not exceed fitZoom, got ${focused.zoom}`);
+  assert.ok(screenRect.x >= DEFAULT_SAFE_INSETS.left - 1, `Left edge clipped under dock: x=${screenRect.x}`);
+  assert.ok(screenRect.y >= DEFAULT_SAFE_INSETS.top - 1, `Header clipped under top dock: y=${screenRect.y}`);
+  assert.ok(screenRect.x + screenRect.width <= screenSize.width - DEFAULT_SAFE_INSETS.right + 1);
+  assert.ok(screenRect.y + screenRect.height <= screenSize.height - DEFAULT_SAFE_INSETS.bottom + 1);
+  assert.equal(isWindowOffscreen(hugeWin, focused, screenSize, DEFAULT_SAFE_INSETS), false);
+
+  // Even for an ultra-wide 8000x6000 window at MIN_ZOOM, top-left close button stays inside usable viewport
+  const ultraWin = { id: 'ultra', x: 500, y: 500, width: 8000, height: 6000, zIndex: 2 };
+  const ultraFocused = computeFocusWindowViewport(ultraWin, screenSize, 0.2, DEFAULT_SAFE_INSETS);
+  const ultraRect = windowToScreenRect(ultraWin, ultraFocused);
+  assert.ok(ultraRect.x >= DEFAULT_SAFE_INSETS.left);
+  assert.ok(ultraRect.y >= DEFAULT_SAFE_INSETS.top);
+  assert.equal(isWindowOffscreen(ultraWin, ultraFocused, screenSize, DEFAULT_SAFE_INSETS), false);
+});
+
+test('R2-2.3: isWindowOffscreen detects when top-left close button is clipped even if right side of header overlaps viewport', () => {
+  const screenSize = { width: 1280, height: 800 };
+  const viewport = { zoom: 1, pan: { x: 0, y: 0 } };
+  // Window starts at x = -100 (close button is offscreen to the left of left dock x=56), while right half of header is visible
+  const closeClippedWin = { id: 'clip', x: -100, y: 120, width: 500, height: 400, zIndex: 1 };
+  assert.equal(isWindowOffscreen(closeClippedWin, viewport, screenSize, DEFAULT_SAFE_INSETS), true);
+});
+
+test('R2-5.1: normalizeAndValidateUrl accepts host:port like example.com:8080 while still blocking unsafe schemes', () => {
+  const hp = normalizeAndValidateUrl('example.com:8080');
+  assert.equal(hp.ok, true);
+  if (hp.ok) assert.equal(hp.url, 'https://example.com:8080/');
+
+  const hpPath = normalizeAndValidateUrl('sub.example.com:3000/chart?s=BTC');
+  assert.equal(hpPath.ok, true);
+  if (hpPath.ok) assert.equal(hpPath.url, 'https://sub.example.com:3000/chart?s=BTC');
+
+  const lh = normalizeAndValidateUrl('localhost:8080/api');
+  assert.equal(lh.ok, true);
+  if (lh.ok) assert.equal(lh.url, 'http://localhost:8080/api');
+
+  assert.equal(normalizeAndValidateUrl('javascript:alert(1)').ok, false);
+  assert.equal(normalizeAndValidateUrl('file:///C:/Windows/System32').ok, false);
+  assert.equal(normalizeAndValidateUrl('data:text/html,hi').ok, false);
+  assert.equal(normalizeAndValidateUrl('vbscript:msgbox(1)').ok, false);
+});

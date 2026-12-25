@@ -81,13 +81,15 @@ export function normalizeAndValidateUrl(raw: string): UrlValidationResult {
     return { ok: false, error: `Ứng dụng nội bộ không được hỗ trợ: ${trimmed}` };
   }
 
-  // Explicitly block dangerous schemes
+  // Explicitly block dangerous schemes, while allowing valid host:port forms like example.com:8080 or localhost:3000
+  const isLikelyHostPort =
+    /^(?:localhost|127\.0\.0\.1|\[::1\]|(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9][-a-zA-Z0-9]*(?:\.[a-zA-Z0-9][-a-zA-Z0-9]*)+):\d{1,5}(?:[/?#].*)?$/i.test(
+      trimmed
+    );
   const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
-  if (schemeMatch) {
+  if (schemeMatch && !isLikelyHostPort) {
     const scheme = schemeMatch[1].toLowerCase();
-    // Allow host:port like localhost:3000 or 127.0.0.1:8080 when preceded by hostname/IP, not a scheme
-    const isLikelyHostPort = /^(localhost|\d{1,3}(?:\.\d{1,3}){3}):\d+/i.test(trimmed);
-    if (!isLikelyHostPort && scheme !== 'http' && scheme !== 'https') {
+    if (scheme !== 'http' && scheme !== 'https') {
       return { ok: false, error: `Giao thức không an toàn bị chặn: ${scheme}:` };
     }
   }
@@ -163,7 +165,8 @@ export function windowToScreenRect(win: Rect, viewport: ViewportState): Rect {
 }
 
 /**
- * Checks whether a window's header (including close button) is unreachable/offscreen.
+ * Checks whether a window's header OR close-button control zone is unreachable/offscreen.
+ * Ensures the top-left close button region (not just any 48px of the header) is strictly inside usable viewport.
  */
 export function isWindowOffscreen(
   win: Rect,
@@ -180,10 +183,22 @@ export function isWindowOffscreen(
     width: screenRect.width,
     height: headerH,
   };
-  // Offscreen if header doesn't meaningfully overlap the usable viewport
-  const overlapX = Math.min(headerRect.x + headerRect.width, usable.x + usable.width) - Math.max(headerRect.x, usable.x);
-  const overlapY = Math.min(headerRect.y + headerRect.height, usable.y + usable.height) - Math.max(headerRect.y, usable.y);
-  return overlapX < 48 || overlapY < 10;
+  const overlapX =
+    Math.min(headerRect.x + headerRect.width, usable.x + usable.width) -
+    Math.max(headerRect.x, usable.x);
+  const overlapY =
+    Math.min(headerRect.y + headerRect.height, usable.y + usable.height) -
+    Math.max(headerRect.y, usable.y);
+  if (overlapX < 48 || overlapY < 10) {
+    return true;
+  }
+
+  // Close-button control zone sits at the top-left of the header (`.dot.red`)
+  const closeZoneW = Math.min(screenRect.width, Math.max(20, 34 * viewport.zoom));
+  const closeOverlapX =
+    Math.min(screenRect.x + closeZoneW, usable.x + usable.width) -
+    Math.max(screenRect.x, usable.x);
+  return closeOverlapX < 10 || screenRect.y < usable.y - 2;
 }
 
 export interface PlaceNewWindowInput {
@@ -288,9 +303,20 @@ export interface FitViewportInput {
   maxZoom?: number;
 }
 
+export interface FitViewportResult extends ViewportState {
+  /** True when all target windows fit inside usable viewport; false when spread exceeds minZoom and fallback focused 1 window. */
+  fitComplete: boolean;
+  /** Window ID focused when `fitComplete === false`. */
+  focusedWindowId?: string;
+  /** Number of target windows still offscreen after fitting. */
+  offscreenCount: number;
+}
+
 /**
  * Computes zoom & pan so the bounding box of `targetWindows` fits cleanly inside
  * the usable viewport (respecting top/left docks) WITHOUT modifying any window's world coordinates.
+ * When windows are too far apart to fit at `minZoom`, honestly reports `fitComplete: false` and
+ * focuses the top-most window so at least one window is guaranteed reachable instead of leaving all offscreen.
  */
 export function computeFitViewport({
   targetWindows,
@@ -299,7 +325,7 @@ export function computeFitViewport({
   bubbleHeaderAllowance = 42,
   minZoom = CanvasEngine.MIN_ZOOM,
   maxZoom = 1.0,
-}: FitViewportInput): ViewportState {
+}: FitViewportInput): FitViewportResult {
   const usable = getUsableViewportRect(screenSize, safeInsets);
 
   if (targetWindows.length === 0) {
@@ -309,6 +335,8 @@ export function computeFitViewport({
         x: Math.round(usable.x + usable.width / 2 - 10400),
         y: Math.round(usable.y + usable.height / 2 - 10200),
       },
+      fitComplete: true,
+      offscreenCount: 0,
     };
   }
 
@@ -332,18 +360,48 @@ export function computeFitViewport({
   const usableCenterX = usable.x + usable.width / 2;
   const usableCenterY = usable.y + usable.height / 2;
 
-  return {
+  const candidateViewport: ViewportState = {
     zoom,
     pan: {
       x: Math.round(usableCenterX - boxCenterX * zoom),
       y: Math.round(usableCenterY - boxCenterY * zoom),
     },
   };
+
+  const offscreenAtCandidate = targetWindows.filter((w) =>
+    isWindowOffscreen(w, candidateViewport, screenSize, safeInsets)
+  );
+
+  // If windows fit cleanly (every header + close button reachable), return full fit
+  if (rawZoom >= minZoom && offscreenAtCandidate.length === 0) {
+    return {
+      ...candidateViewport,
+      fitComplete: true,
+      offscreenCount: 0,
+    };
+  }
+
+  // Spread exceeds minZoom (or some windows would be clipped offscreen):
+  // NEVER silently leave all windows offscreen and NEVER mutate world coordinates.
+  // Focus the highest-zIndex (most recently active) window and honestly report fitComplete: false.
+  const primary = [...targetWindows].sort((a, b) => b.zIndex - a.zIndex)[0];
+  const focused = computeFocusWindowViewport(primary, screenSize, minZoom, safeInsets);
+  const remainingOffscreen = targetWindows.filter((w) =>
+    isWindowOffscreen(w, focused, screenSize, safeInsets)
+  ).length;
+
+  return {
+    ...focused,
+    fitComplete: remainingOffscreen === 0,
+    focusedWindowId: primary.id,
+    offscreenCount: remainingOffscreen,
+  };
 }
 
 /**
- * Computes a viewport that centers and reveals a single window (and its header/close button)
+ * Computes a viewport that centers and reveals a single window (and its header + close button)
  * inside the usable viewport without altering the window's world coordinates.
+ * Guarantees `zoom <= fitZoom` so focusing NEVER blows a large window up past the viewport.
  */
 export function computeFocusWindowViewport(
   win: WindowGeometryItem,
@@ -357,23 +415,68 @@ export function computeFocusWindowViewport(
   const availH = Math.max(120, usable.height - pad * 2);
 
   const fitZoom = Math.min(availW / Math.max(1, win.width), availH / Math.max(1, win.height));
-  // Preserve user zoom if window fits comfortably, otherwise zoom out just enough to show header+body
   const safeCurZoom = Number.isFinite(currentZoom) && currentZoom > 0 ? currentZoom : 1;
-  const zoom =
-    win.width * safeCurZoom <= availW && win.height * safeCurZoom <= availH
-      ? Number(Math.min(CanvasEngine.MAX_ZOOM, Math.max(0.55, safeCurZoom)).toFixed(3))
-      : Number(Math.min(1.0, Math.max(CanvasEngine.MIN_ZOOM, fitZoom)).toFixed(3));
 
-  const winCenterX = win.x + win.width / 2;
-  const winCenterY = win.y + win.height / 2;
-  const usableCenterX = usable.x + usable.width / 2;
-  const usableCenterY = usable.y + usable.height / 2;
+  // Never exceed fitZoom! Only lift very small zoom up to min(0.55, fitZoom) so window always fits inside usable rect.
+  const desiredMinZoom = Math.min(0.55, fitZoom);
+  const targetZoom = Math.min(fitZoom, Math.max(safeCurZoom, desiredMinZoom));
+  const zoom = Number(
+    Math.min(CanvasEngine.MAX_ZOOM, Math.max(CanvasEngine.MIN_ZOOM, targetZoom)).toFixed(3)
+  );
+
+  const scaledW = win.width * zoom;
+  const scaledH = win.height * zoom;
+
+  // If the window still exceeds usable rect even at MIN_ZOOM, anchor top-left (header + close button) inside usable rect
+  let targetScreenX: number;
+  let targetScreenY: number;
+  if (scaledW > usable.width - 16) {
+    targetScreenX = usable.x + 8;
+  } else {
+    targetScreenX = usable.x + (usable.width - scaledW) / 2;
+  }
+
+  if (scaledH > usable.height - 16) {
+    targetScreenY = usable.y + 8;
+  } else {
+    targetScreenY = usable.y + (usable.height - scaledH) / 2;
+  }
 
   return {
     zoom,
     pan: {
-      x: Math.round(usableCenterX - winCenterX * zoom),
-      y: Math.round(usableCenterY - winCenterY * zoom),
+      x: Math.round(targetScreenX - win.x * zoom),
+      y: Math.round(targetScreenY - win.y * zoom),
     },
   };
+}
+
+/**
+ * Explicit user-triggered helper to gently separate windows that share exact/near-identical coordinates
+ * (e.g. legacy workspaces saved with stacked windows). NEVER runs automatically.
+ */
+export function separateExactOverlappingWindows<T extends WindowGeometryItem>(
+  windows: T[],
+  offsetStep = 44
+): { windows: T[]; movedCount: number } {
+  const placed: Array<{ x: number; y: number }> = [];
+  let movedCount = 0;
+
+  const next = windows.map((w) => {
+    let x = w.x;
+    let y = w.y;
+    let shifted = false;
+    let guard = 0;
+    while (placed.some((p) => Math.abs(p.x - x) < 16 && Math.abs(p.y - y) < 16) && guard < 32) {
+      x += offsetStep;
+      y += offsetStep;
+      shifted = true;
+      guard += 1;
+    }
+    if (shifted) movedCount += 1;
+    placed.push({ x, y });
+    return shifted ? { ...w, x, y } : w;
+  });
+
+  return { windows: next, movedCount };
 }
