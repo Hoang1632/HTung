@@ -3,7 +3,9 @@
 
 use crate::forex::ForexCacheState;
 use crate::memory::{run_clean_memory, CleanMemoryResult};
-use crate::storage::{load_workspace_from_dir, log_crash, save_workspace_to_dir};
+use crate::storage::{
+    load_workspace_from_dir, log_crash, save_workspace_to_dir, LoadWorkspaceResult,
+};
 use crate::webview_mgr::{redact_url_for_log, WebviewManager};
 use serde::Serialize;
 use serde_json::Value;
@@ -72,7 +74,7 @@ pub fn load_workspace(
     webview: Webview,
     app: AppHandle,
     account_id: Option<String>,
-) -> Result<Option<Value>, String> {
+) -> Result<LoadWorkspaceResult, String> {
     ensure_trusted_caller(&webview)?;
     let dir = resolve_storage_dir(&app)?;
     Ok(load_workspace_from_dir(&dir, account_id.as_deref()))

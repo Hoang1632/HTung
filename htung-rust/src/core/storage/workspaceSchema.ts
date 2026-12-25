@@ -26,9 +26,18 @@ export type NormalizeResult =
   | { status: 'corrupt'; error: string };
 
 export type ReconcileResult =
-  | { status: 'ok'; source: 'db' | 'local'; data: VersionedWorkspaceData; hadRepairs: boolean }
+  | {
+      status: 'ok';
+      source: 'db' | 'local';
+      data: VersionedWorkspaceData;
+      hadRepairs: boolean;
+      /** True when backend primary file was corrupt/ioError — caller must NOT silently overwrite disk. */
+      protectDisk: boolean;
+      warning?: string;
+    }
   | { status: 'empty' }
-  | { status: 'corrupt'; error: string };
+  | { status: 'corrupt'; error: string; protectDisk: true }
+  | { status: 'ioError'; error: string; protectDisk: true };
 
 export function createFreshProfileDefaults(defaults: WorkspaceDefaults): VersionedWorkspaceData {
   return {
@@ -248,55 +257,160 @@ export function normalizeWorkspacePayload(
   };
 }
 
+function unwrapBackendLoad(dbInput: unknown): {
+  kind: 'valid' | 'missing' | 'corrupt' | 'ioError';
+  rawData?: unknown;
+  warning?: string;
+  error?: string;
+} {
+  if (dbInput === null || dbInput === undefined) {
+    return { kind: 'missing' };
+  }
+  if (isPlainObject(dbInput) && typeof dbInput.status === 'string') {
+    if (dbInput.status === 'missing') {
+      return { kind: 'missing' };
+    }
+    if (dbInput.status === 'corrupt') {
+      return {
+        kind: 'corrupt',
+        error:
+          typeof dbInput.error === 'string' && dbInput.error
+            ? dbInput.error
+            : 'Tệp hồ sơ trên đĩa bị hỏng (corrupt JSON).',
+      };
+    }
+    if (dbInput.status === 'ioError') {
+      return {
+        kind: 'ioError',
+        error:
+          typeof dbInput.error === 'string' && dbInput.error
+            ? dbInput.error
+            : 'Lỗi I/O khi đọc tệp hồ sơ trên đĩa.',
+      };
+    }
+    if (dbInput.status === 'valid') {
+      return {
+        kind: 'valid',
+        rawData: dbInput.data,
+        warning: typeof dbInput.warning === 'string' ? dbInput.warning : undefined,
+      };
+    }
+  }
+  // Direct legacy/plain object or malformed non-object passed in tests
+  return { kind: 'valid', rawData: dbInput };
+}
+
 /**
- * Reconciles backend DB snapshot vs LocalStorage fallback by selecting the newest valid revision.
- * Distinguishes `empty` (no data anywhere) from `corrupt` (data present but invalid).
+ * Reconciles backend DB load result (`valid` | `missing` | `corrupt` | `ioError`) vs LocalStorage fallback
+ * by selecting the newest valid revision.
+ * Strictly distinguishes `empty` (genuinely missing everywhere) from `corrupt` / `ioError` so
+ * backend read/corruption failures NEVER turn into preset defaults or overwrite original disk bytes.
  */
 export function pickNewestValidWorkspace(
-  dbRaw: unknown,
+  dbInput: unknown,
   localRaw: unknown,
   defaults: WorkspaceDefaults
 ): ReconcileResult {
-  const hasDb = dbRaw !== null && dbRaw !== undefined;
+  const db = unwrapBackendLoad(dbInput);
   const hasLocal = localRaw !== null && localRaw !== undefined;
 
-  if (!hasDb && !hasLocal) {
+  if (db.kind === 'missing' && !hasLocal) {
     return { status: 'empty' };
   }
 
-  const dbNorm = hasDb ? normalizeWorkspacePayload(dbRaw, defaults) : null;
+  const dbNorm =
+    db.kind === 'valid' ? normalizeWorkspacePayload(db.rawData, defaults) : null;
   const localNorm = hasLocal ? normalizeWorkspacePayload(localRaw, defaults) : null;
 
   const dbOk = dbNorm && dbNorm.status === 'ok' ? dbNorm : null;
   const localOk = localNorm && localNorm.status === 'ok' ? localNorm : null;
 
+  // Backend reported explicit Corrupt or IoError:
+  if (db.kind === 'corrupt' || db.kind === 'ioError') {
+    if (localOk) {
+      return {
+        status: 'ok',
+        source: 'local',
+        data: localOk.data,
+        hadRepairs: localOk.hadRepairs,
+        protectDisk: true,
+        warning: db.error,
+      };
+    }
+    return db.kind === 'ioError'
+      ? { status: 'ioError', error: db.error || 'Lỗi đọc đĩa.', protectDisk: true }
+      : { status: 'corrupt', error: db.error || 'Dữ liệu hồ sơ bị hỏng.', protectDisk: true };
+  }
+
   if (dbOk && localOk) {
     const dbRev = dbOk.data.revision ?? 0;
     const localRev = localOk.data.revision ?? 0;
     if (localRev > dbRev) {
-      return { status: 'ok', source: 'local', data: localOk.data, hadRepairs: localOk.hadRepairs };
+      return {
+        status: 'ok',
+        source: 'local',
+        data: localOk.data,
+        hadRepairs: localOk.hadRepairs,
+        protectDisk: false,
+        warning: db.warning,
+      };
     }
     if (dbRev > localRev) {
-      return { status: 'ok', source: 'db', data: dbOk.data, hadRepairs: dbOk.hadRepairs };
+      return {
+        status: 'ok',
+        source: 'db',
+        data: dbOk.data,
+        hadRepairs: dbOk.hadRepairs,
+        protectDisk: false,
+        warning: db.warning,
+      };
     }
     const dbTs = dbOk.data.updatedAt ?? 0;
     const localTs = localOk.data.updatedAt ?? 0;
     if (localTs > dbTs) {
-      return { status: 'ok', source: 'local', data: localOk.data, hadRepairs: localOk.hadRepairs };
+      return {
+        status: 'ok',
+        source: 'local',
+        data: localOk.data,
+        hadRepairs: localOk.hadRepairs,
+        protectDisk: false,
+        warning: db.warning,
+      };
     }
-    return { status: 'ok', source: 'db', data: dbOk.data, hadRepairs: dbOk.hadRepairs };
+    return {
+      status: 'ok',
+      source: 'db',
+      data: dbOk.data,
+      hadRepairs: dbOk.hadRepairs,
+      protectDisk: false,
+      warning: db.warning,
+    };
   }
 
   if (dbOk) {
-    return { status: 'ok', source: 'db', data: dbOk.data, hadRepairs: dbOk.hadRepairs };
+    return {
+      status: 'ok',
+      source: 'db',
+      data: dbOk.data,
+      hadRepairs: dbOk.hadRepairs,
+      protectDisk: false,
+      warning: db.warning,
+    };
   }
 
   if (localOk) {
-    return { status: 'ok', source: 'local', data: localOk.data, hadRepairs: localOk.hadRepairs };
+    return {
+      status: 'ok',
+      source: 'local',
+      data: localOk.data,
+      hadRepairs: localOk.hadRepairs,
+      protectDisk: dbNorm?.status === 'corrupt',
+      warning: dbNorm?.status === 'corrupt' ? dbNorm.error : undefined,
+    };
   }
 
   const errMsg =
     (dbNorm?.status === 'corrupt' ? dbNorm.error : '') ||
     (localNorm?.status === 'corrupt' ? localNorm.error : 'Dữ liệu hồ sơ bị hỏng.');
-  return { status: 'corrupt', error: errMsg };
+  return { status: 'corrupt', error: errMsg, protectDisk: true };
 }

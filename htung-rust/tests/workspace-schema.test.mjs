@@ -132,3 +132,79 @@ test('P1-06: Reconciliation picks newest valid revision between localStorage and
     assert.equal(pickedReverse.data.revision, 4);
   }
 });
+
+test('R2-3: Backend Missing vs Corrupt vs IoError are strictly distinguished so read errors NEVER become empty preset', () => {
+  // Missing everywhere -> empty
+  assert.equal(pickNewestValidWorkspace({ status: 'missing' }, null, DEFAULTS).status, 'empty');
+
+  // Backend corrupt + local missing -> corrupt with protectDisk=true (NEVER empty!)
+  const corruptRes = pickNewestValidWorkspace(
+    { status: 'corrupt', error: 'JSON parse error' },
+    null,
+    DEFAULTS
+  );
+  assert.equal(corruptRes.status, 'corrupt');
+  if (corruptRes.status === 'corrupt') {
+    assert.equal(corruptRes.protectDisk, true);
+  }
+
+  // Backend ioError + local missing -> ioError with protectDisk=true (NEVER empty!)
+  const ioRes = pickNewestValidWorkspace(
+    { status: 'ioError', error: 'Permission denied' },
+    null,
+    DEFAULTS
+  );
+  assert.equal(ioRes.status, 'ioError');
+  if (ioRes.status === 'ioError') {
+    assert.equal(ioRes.protectDisk, true);
+  }
+
+  // Backend corrupt + valid local recovery -> returns local data WITH protectDisk=true so corrupt disk file stays untouched!
+  const localRecovery = pickNewestValidWorkspace(
+    { status: 'corrupt', error: 'Primary & backup corrupt' },
+    {
+      schemaVersion: WORKSPACE_SCHEMA_VERSION,
+      revision: 7,
+      updatedAt: 50000,
+      windows: [{ id: 'w-rec', url: 'https://example.com', x: 50, y: 60, width: 500, height: 400, zIndex: 1, autoScale: true }],
+      zoom: 0.9,
+    },
+    DEFAULTS
+  );
+  assert.equal(localRecovery.status, 'ok');
+  if (localRecovery.status === 'ok') {
+    assert.equal(localRecovery.source, 'local');
+    assert.equal(localRecovery.protectDisk, true);
+    assert.equal(localRecovery.data.windows.length, 1);
+  }
+
+  // Backend valid envelope recovered from .bak vs newer local revision
+  const wrappedValid = pickNewestValidWorkspace(
+    {
+      status: 'valid',
+      recoveredFromBackup: true,
+      warning: 'Recovered from .bak',
+      data: {
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        revision: 2,
+        updatedAt: 1000,
+        windows: [],
+        zoom: 1,
+      },
+    },
+    {
+      schemaVersion: WORKSPACE_SCHEMA_VERSION,
+      revision: 5,
+      updatedAt: 2000,
+      windows: [],
+      zoom: 0.8,
+    },
+    DEFAULTS
+  );
+  assert.equal(wrappedValid.status, 'ok');
+  if (wrappedValid.status === 'ok') {
+    assert.equal(wrappedValid.source, 'local');
+    assert.equal(wrappedValid.protectDisk, false);
+    assert.equal(wrappedValid.data.revision, 5);
+  }
+});

@@ -136,9 +136,20 @@ export function isTauriRuntime(): boolean {
 // 1. Storage & Persistence Commands
 // ============================================================================
 
-export async function loadWorkspace(accountId: string): Promise<WorkspaceData | null> {
-  if (!isTauriRuntime()) return null;
-  return invoke<WorkspaceData | null>('load_workspace', { accountId });
+export type LoadWorkspaceResult =
+  | {
+      status: 'valid';
+      data: WorkspaceData;
+      recoveredFromBackup: boolean;
+      warning?: string;
+    }
+  | { status: 'missing' }
+  | { status: 'corrupt'; error: string }
+  | { status: 'ioError'; error: string };
+
+export async function loadWorkspace(accountId: string): Promise<LoadWorkspaceResult> {
+  if (!isTauriRuntime()) return { status: 'missing' };
+  return invoke<LoadWorkspaceResult>('load_workspace', { accountId });
 }
 
 export async function saveWorkspace(

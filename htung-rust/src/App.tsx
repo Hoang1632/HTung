@@ -54,7 +54,9 @@ function App() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const revisionRef = useRef<number>(0);
   const corruptGuardRef = useRef<boolean>(false);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveQueuesRef = useRef<Record<string, Promise<void>>>({});
+  const latestDispatchedRevRef = useRef<Record<string, number>>({});
+  const activeProfileRef = useRef<string>('default');
   const latestPayloadRef = useRef<VersionedWorkspaceData | null>(null);
   const loadedProfileRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -1245,29 +1247,49 @@ function App() {
       }
     };
 
-    const finishWithReconcile = (dbRaw: unknown, dbFailed: boolean) => {
+    const finishWithReconcile = (dbLoad: unknown) => {
       if (!isMounted) return;
+      activeProfileRef.current = currentUser;
       const defaults = {
         bgUrl: bgBlackholeImg,
         screenWidth: window.innerWidth,
         screenHeight: window.innerHeight,
       };
       const localRaw = readLocalRaw();
-      const result = pickNewestValidWorkspace(dbRaw, localRaw, defaults);
+      const result = pickNewestValidWorkspace(dbLoad, localRaw, defaults);
 
       if (result.status === 'ok') {
         applyNormalizedWorkspace(result.data);
-        setSaveStatus(dbFailed ? 'dirty' : 'saved');
-        setSaveError(dbFailed ? 'Không đọc được DB cục bộ, đã phục hồi từ bản dự phòng.' : null);
-      } else if (result.status === 'corrupt') {
-        // Không tự ý ghi đè dữ liệu hỏng bằng preset mặc định!
+        if (result.protectDisk) {
+          // Backend báo corrupt/ioError nhưng local còn bản hợp lệ: nạp bản phục hồi cục bộ và KHÓA ghi đè tệp gốc!
+          corruptGuardRef.current = true;
+          setSaveStatus('corrupt');
+          setSaveError(
+            result.warning || 'Tệp gốc trên đĩa đang bị lỗi; tạm khóa ghi đè để bảo vệ dữ liệu gốc.'
+          );
+          showToast(
+            `Đã khôi phục tạm từ localStorage cho "${currentUser}". Tệp gốc bị lỗi trên đĩa được giữ nguyên không ghi đè.`,
+            'error'
+          );
+        } else {
+          setSaveStatus('saved');
+          setSaveError(result.warning ?? null);
+          if (result.warning) {
+            showToast(result.warning, 'info');
+          }
+        }
+      } else if (result.status === 'corrupt' || result.status === 'ioError') {
+        // KHÔNG BAO GIỜ biến lỗi đọc/file hỏng thành hồ sơ mới hay ghi đè preset mặc định! (R2-3)
         corruptGuardRef.current = true;
         applyNormalizedWorkspace(createFreshProfileDefaults(defaults));
         setSaveStatus('corrupt');
         setSaveError(result.error);
-        showToast(`Hồ sơ "${currentUser}" có dữ liệu bị hỏng; đã tạm dừng ghi đè để bảo vệ tệp gốc.`, 'error');
+        showToast(
+          `Hồ sơ "${currentUser}" gặp lỗi đọc/dữ liệu hỏng (${result.error}). Đã giữ nguyên tệp gốc & tạm khóa tự lưu.`,
+          'error'
+        );
       } else {
-        // Hồ sơ hoàn toàn mới chưa từng lưu
+        // Hồ sơ hoàn toàn mới (Missing trên cả đĩa và localStorage)
         if (currentUser === 'default') {
           const fresh = createFreshProfileDefaults(defaults);
           const fitted = computeFitViewport({
@@ -1301,13 +1323,15 @@ function App() {
 
     if (hasBackend) {
       loadWorkspace(currentUser)
-        .then((dbData) => finishWithReconcile(dbData, false))
+        .then((dbLoad) => finishWithReconcile(dbLoad))
         .catch((e: unknown) => {
-          console.error('Lỗi đọc Backend Database, đối chiếu sang localStorage:', e);
-          finishWithReconcile(null, true);
+          const errMsg = e instanceof Error ? e.message : String(e);
+          console.error('Lỗi IPC đọc Backend Database:', errMsg);
+          // Lỗi IPC đọc backend PHẢI báo ioError để KHÔNG bao giờ biến thành hồ sơ trống & ghi đè preset!
+          finishWithReconcile({ status: 'ioError', error: `Lỗi IPC đọc dữ liệu: ${errMsg}` });
         });
     } else {
-      queueMicrotask(() => finishWithReconcile(null, false));
+      queueMicrotask(() => finishWithReconcile({ status: 'missing' }));
     }
 
     return () => {
@@ -1367,32 +1391,60 @@ function App() {
     ]
   );
 
-  // Hàng đợi ghi tuần tự per-profile có retry giới hạn & ack thật (P1-06)
+  // Hàng đợi ghi tuần tự per-profile có retry giới hạn, lọc ACK cũ & báo lỗi localStorage thật (P1-06, R2-3)
   const flushSaveSnapshot = useCallback(
     (profileId: string, payload: VersionedWorkspaceData): Promise<void> => {
       if (corruptGuardRef.current) return Promise.resolve();
 
+      const rev = payload.revision ?? 0;
+      latestDispatchedRevRef.current[profileId] = Math.max(
+        latestDispatchedRevRef.current[profileId] ?? 0,
+        rev
+      );
+
+      let localSaveOk = true;
+      let localErrMsg: string | null = null;
       try {
         localStorage.setItem('cw_saved_workspace_' + profileId, JSON.stringify(payload));
       } catch (err) {
+        localSaveOk = false;
+        localErrMsg = err instanceof Error ? err.message : 'Lỗi ghi localStorage';
         console.warn('Lỗi ghi localStorage:', err);
       }
 
       if (!isTauriRuntime()) {
-        setSaveStatus('saved');
-        setSaveError(null);
+        if (activeProfileRef.current === profileId) {
+          if (localSaveOk) {
+            setSaveStatus('saved');
+            setSaveError(null);
+          } else {
+            // Không bao giờ báo Saved nếu localStorage lỗi ở browser mode!
+            setSaveStatus('error');
+            setSaveError(`Lưu trình duyệt thất bại: ${localErrMsg}`);
+          }
+        }
         return Promise.resolve();
       }
 
-      setSaveStatus('saving');
-      const task = saveQueueRef.current.then(async () => {
+      if (activeProfileRef.current === profileId) {
+        setSaveStatus('saving');
+      }
+
+      const prevQueue = saveQueuesRef.current[profileId] ?? Promise.resolve();
+      const task = prevQueue.then(async () => {
         let lastErr: unknown = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             const ack = await saveWorkspace(profileId, payload);
             if (ack?.ok) {
-              setSaveStatus('saved');
-              setSaveError(null);
+              // Chỉ đánh dấu Saved nếu vẫn đang ở đúng hồ sơ và KHÔNG có snapshot mới hơn đang chờ lưu!
+              if (
+                activeProfileRef.current === profileId &&
+                rev >= (latestDispatchedRevRef.current[profileId] ?? 0)
+              ) {
+                setSaveStatus('saved');
+                setSaveError(null);
+              }
               return;
             }
             lastErr = new Error('Backend không xác nhận lưu (ok=false)');
@@ -1400,16 +1452,18 @@ function App() {
             lastErr = err;
           }
         }
-        setSaveStatus('error');
-        setSaveError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+        if (activeProfileRef.current === profileId) {
+          setSaveStatus('error');
+          setSaveError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+        }
       });
-      saveQueueRef.current = task.catch(() => {});
+      saveQueuesRef.current[profileId] = task.catch(() => {});
       return task;
     },
     []
   );
 
-  // Tự động lưu có điều tiết: KHÔNG ghi localStorage/IPC mỗi pixel khi đang kéo/pan (P1-09)
+  // Tự động lưu: ghi bản phục hồi localStorage TỨC THÌ (sống sót nếu kill < 400ms), debounce IPC đĩa 400ms (P1-06, R2-3)
   useEffect(() => {
     if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
     if (isDragging || isPanning) {
@@ -1419,8 +1473,33 @@ function App() {
 
     const snapshot = buildSnapshotPayload(true);
     latestPayloadRef.current = snapshot;
-    setSaveStatus('dirty');
+    latestDispatchedRevRef.current[currentUser] = Math.max(
+      latestDispatchedRevRef.current[currentUser] ?? 0,
+      snapshot.revision ?? 0
+    );
 
+    // Ghi ngay bản khôi phục localStorage (0ms delay) để chống mất thay đổi khi bị kill trước 400ms
+    let localImmediateOk = true;
+    let localImmediateErr: string | null = null;
+    try {
+      localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(snapshot));
+    } catch (err) {
+      localImmediateOk = false;
+      localImmediateErr = err instanceof Error ? err.message : 'Lỗi ghi localStorage';
+    }
+
+    if (!isTauriRuntime()) {
+      if (localImmediateOk) {
+        setSaveStatus('saved');
+        setSaveError(null);
+      } else {
+        setSaveStatus('error');
+        setSaveError(`Lưu trình duyệt thất bại: ${localImmediateErr}`);
+      }
+      return;
+    }
+
+    setSaveStatus('dirty');
     const timer = window.setTimeout(() => {
       flushSaveSnapshot(currentUser, snapshot);
     }, 400);
@@ -1444,12 +1523,13 @@ function App() {
     flushSaveSnapshot,
   };
 
-  // Flush an toàn khi đóng ứng dụng (native Tauri close-request + browser beforeunload)
+  // Flush an toàn khi đóng ứng dụng — LUÔN tạo snapshot tươi ngay cả khi đang kéo/pan (R2-3)
   useEffect(() => {
     const handleBeforeUnload = () => {
       const ctx = closeFlushContextRef.current;
       if (!ctx.isLoaded || loadedProfileRef.current !== ctx.currentUser || corruptGuardRef.current) return;
-      const payload = latestPayloadRef.current ?? ctx.buildSnapshotPayload(false);
+      const payload = ctx.buildSnapshotPayload(true);
+      latestPayloadRef.current = payload;
       try {
         localStorage.setItem('cw_saved_workspace_' + ctx.currentUser, JSON.stringify(payload));
       } catch {}
@@ -1469,8 +1549,9 @@ function App() {
           }
           flushing = true;
           try {
-            const payload = latestPayloadRef.current ?? ctx.buildSnapshotPayload(false);
-            // Tauri v2 onCloseRequested tự đợi async handler rồi gọi destroy() khi không preventDefault()
+            // Tạo snapshot TƯƠI ngay tại thời điểm đóng (không dùng latestPayloadRef cũ lúc đang drag/pan!)
+            const payload = ctx.buildSnapshotPayload(true);
+            latestPayloadRef.current = payload;
             await Promise.race([
               ctx.flushSaveSnapshot(ctx.currentUser, payload),
               new Promise((r) => setTimeout(r, 1500)),
@@ -1500,9 +1581,10 @@ function App() {
     const targetAccount = nextAccount.trim() || 'default';
     if (targetAccount === currentUser) return;
 
-    // Flush hồ sơ đang mở TRƯỚC khi chuyển sang hồ sơ mới (P1-06)
+    // Flush snapshot TƯƠI của hồ sơ đang mở TRƯỚC khi chuyển sang hồ sơ mới (kể cả khi đang kéo/pan - R2-3)
     if (isLoaded && loadedProfileRef.current === currentUser && !corruptGuardRef.current) {
-      const payload = latestPayloadRef.current ?? buildSnapshotPayload(false);
+      const payload = buildSnapshotPayload(true);
+      latestPayloadRef.current = payload;
       await flushSaveSnapshot(currentUser, payload);
     }
 
