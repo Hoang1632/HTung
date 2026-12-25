@@ -1,0 +1,981 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HTUNG Workspace - Mô phỏng Giữ 5s Vứt / Quăng Cửa Sổ Bong Bóng</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+    body {
+      background-color: #08090d;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+    }
+    /* Grid nền canvas */
+    .canvas-bg {
+      position: absolute;
+      inset: 0;
+      background-image: 
+        radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+        linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+      background-size: 32px 32px, 128px 128px, 128px 128px;
+      pointer-events: none;
+    }
+
+    /* Top Control Bar */
+    .top-bar {
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 1000;
+      background: rgba(15, 18, 26, 0.88);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 9999px;
+      padding: 8px 20px;
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+    }
+    .top-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: #ffffff;
+    }
+    .badge-live {
+      background: #10b981;
+      color: #000;
+      font-size: 9px;
+      font-weight: 800;
+      padding: 2px 6px;
+      border-radius: 10px;
+      text-transform: uppercase;
+    }
+    .preset-group {
+      display: flex;
+      background: rgba(0, 0, 0, 0.4);
+      padding: 3px;
+      border-radius: 20px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .preset-btn {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      padding: 5px 12px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      border-radius: 14px;
+      transition: all 0.2s;
+    }
+    .preset-btn.active {
+      background: #ffffff;
+      color: #000000;
+      box-shadow: 0 2px 8px rgba(255, 255, 255, 0.25);
+    }
+    .time-selector {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+    .time-selector select {
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 6px;
+      padding: 3px 6px;
+      font-size: 11px;
+      outline: none;
+      cursor: pointer;
+    }
+    .reset-btn {
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      color: #fca5a5;
+      padding: 5px 12px;
+      border-radius: 14px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .reset-btn:hover {
+      background: rgba(239, 68, 68, 0.3);
+      color: #fff;
+    }
+
+    /* Status Instruction Toast */
+    .instruction-hud {
+      position: absolute;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(13, 16, 23, 0.92);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 10px 24px;
+      border-radius: 12px;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+      z-index: 1000;
+      pointer-events: none;
+    }
+    .instruction-hud .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #38bdf8;
+      box-shadow: 0 0 10px #38bdf8;
+      animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.85); }
+    }
+
+    /* BONG BÓNG CONTAINER */
+    .bubble-wrapper {
+      position: absolute;
+      top: 100px;
+      left: 60px;
+      width: 840px;
+      height: 540px;
+      background: rgba(12, 14, 20, 0.65);
+      backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 16px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+      transition: border-color 0.3s, box-shadow 0.3s;
+      display: flex;
+      flex-direction: column;
+    }
+    .bubble-wrapper.drag-over-active {
+      border: 2px dashed #38bdf8 !important;
+      box-shadow: 0 0 35px rgba(56, 189, 248, 0.35) !important;
+      background: rgba(14, 22, 38, 0.85);
+    }
+    .bubble-header {
+      height: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      cursor: grab;
+    }
+    .bubble-title-area {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #64748b;
+      letter-spacing: 0.5px;
+    }
+    .bubble-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .bubble-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #94a3b8;
+      font-size: 10px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .bubble-btn.active {
+      background: #ffffff;
+      color: #000;
+      border-color: #fff;
+    }
+    .bubble-grid {
+      flex: 1;
+      padding: 10px;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      grid-template-rows: repeat(2, 1fr);
+      gap: 10px;
+      position: relative;
+    }
+    .bubble-grid-3x2 {
+      grid-template-columns: repeat(3, 1fr);
+      grid-template-rows: repeat(2, 1fr);
+    }
+
+    /* Drop Zone Hint khi đang kéo cửa sổ ngoài */
+    .bubble-drop-hint {
+      position: absolute;
+      inset: 10px;
+      border: 2px dashed rgba(56, 189, 248, 0.6);
+      background: rgba(56, 189, 248, 0.08);
+      border-radius: 12px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 100;
+      pointer-events: none;
+      backdrop-filter: blur(4px);
+    }
+    .bubble-drop-hint.show {
+      display: flex;
+      animation: fadeIn 0.2s ease-out;
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: scale(0.98); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    /* CỬA SỔ (WINDOW CARD) */
+    .window-card {
+      background: rgba(18, 22, 31, 0.95);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4);
+      position: relative;
+      cursor: default;
+      transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s, border-color 0.2s;
+    }
+    /* Cửa sổ ngoài bong bóng (Free-floating) */
+    .window-card.free-floating {
+      position: absolute;
+      width: 380px;
+      height: 250px;
+      z-index: 50;
+      box-shadow: 0 15px 35px rgba(0, 0, 0, 0.6);
+      border-color: rgba(255, 255, 255, 0.15);
+    }
+
+    /* Window Header */
+    .win-header {
+      height: 28px;
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px;
+      cursor: grab;
+      position: relative;
+    }
+    .win-header:active {
+      cursor: grabbing;
+    }
+    .win-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .win-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+    .win-dot.red { background: #ef4444; }
+    .win-dot.green { background: #10b981; }
+    .win-dot.blue { background: #3b82f6; }
+    .win-dot.purple { background: #a855f7; }
+
+    .win-body {
+      flex: 1;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: #0d1017;
+      position: relative;
+    }
+    .chart-placeholder {
+      flex: 1;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px dashed rgba(255, 255, 255, 0.06);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 6px;
+      color: #64748b;
+      font-size: 11px;
+    }
+    .mini-candles {
+      display: flex;
+      align-items: flex-end;
+      gap: 4px;
+      height: 36px;
+    }
+    .candle {
+      width: 6px;
+      border-radius: 2px;
+    }
+    .candle.green { background: #10b981; }
+    .candle.red { background: #ef4444; }
+
+    /* TRẠNG THÁI: GIỮ 5S KÍCH HOẠT (HOLD PROGRESS RING) */
+    .hold-ring-overlay {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 90px;
+      height: 90px;
+      pointer-events: none;
+      z-index: 200;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+    }
+    .hold-ring-overlay.active {
+      display: flex;
+    }
+    .hold-ring-svg {
+      width: 80px;
+      height: 80px;
+      transform: rotate(-90deg);
+    }
+    .hold-ring-bg {
+      fill: none;
+      stroke: rgba(255, 255, 255, 0.15);
+      stroke-width: 6;
+    }
+    .hold-ring-circle {
+      fill: none;
+      stroke-width: 6;
+      stroke-linecap: round;
+      stroke-dasharray: 220;
+      stroke-dashoffset: 220;
+      transition: stroke-dashoffset 0.1s linear;
+    }
+    .hold-ring-text {
+      position: absolute;
+      font-size: 12px;
+      font-weight: 800;
+      color: #fff;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* TRẠNG THÁI 1: SẴN SÀNG VỨT RA (EJECT READY) */
+    .window-card.state-eject-ready {
+      border: 2px solid #f59e0b !important;
+      box-shadow: 0 0 25px rgba(245, 158, 11, 0.45), 0 10px 30px rgba(0,0,0,0.8) !important;
+      animation: floatShake 0.4s infinite alternate ease-in-out;
+      transform: scale(1.02);
+      z-index: 90;
+    }
+    .state-eject-ready .win-header {
+      background: rgba(245, 158, 11, 0.2);
+    }
+    .eject-tag {
+      position: absolute;
+      top: 32px;
+      right: 10px;
+      background: #f59e0b;
+      color: #000;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 3px 8px;
+      border-radius: 6px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+      display: none;
+      z-index: 10;
+    }
+    .state-eject-ready .eject-tag {
+      display: block;
+      animation: bounce 0.6s infinite alternate;
+    }
+
+    /* TRẠNG THÁI 2: SẴN SÀNG QUĂNG VÀO (INJECT READY) */
+    .window-card.state-inject-ready {
+      border: 2px solid #a855f7 !important;
+      box-shadow: 0 0 30px rgba(168, 85, 247, 0.5), 0 15px 40px rgba(0,0,0,0.8) !important;
+      animation: floatMagnet 0.8s infinite alternate ease-in-out;
+      transform: scale(1.03);
+      z-index: 120;
+    }
+    .state-inject-ready .win-header {
+      background: rgba(168, 85, 247, 0.25);
+    }
+    .inject-tag {
+      position: absolute;
+      top: 32px;
+      right: 10px;
+      background: #a855f7;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 3px 8px;
+      border-radius: 6px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+      display: none;
+      z-index: 10;
+    }
+    .state-inject-ready .inject-tag {
+      display: block;
+      animation: bounce 0.6s infinite alternate;
+    }
+
+    @keyframes floatShake {
+      0% { transform: scale(1.02) rotate(-0.5deg); }
+      100% { transform: scale(1.02) rotate(0.5deg); }
+    }
+    @keyframes floatMagnet {
+      0% { transform: scale(1.03) translateY(-3px); }
+      100% { transform: scale(1.03) translateY(3px); }
+    }
+    @keyframes bounce {
+      0% { transform: translateY(0); }
+      100% { transform: translateY(-3px); }
+    }
+
+    /* Bảng sự kiện Action Log */
+    .log-panel {
+      position: absolute;
+      bottom: 24px;
+      right: 24px;
+      width: 320px;
+      background: rgba(15, 18, 26, 0.88);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 11px;
+      max-height: 180px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      z-index: 1000;
+    }
+    .log-title {
+      font-weight: 700;
+      color: #94a3b8;
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 4px;
+    }
+    .log-list {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .log-entry {
+      color: #cbd5e1;
+      line-height: 1.4;
+      font-family: monospace;
+      font-size: 10.5px;
+    }
+    .log-entry span.time { color: #64748b; margin-right: 6px; }
+    .log-entry.eject { color: #fbbf24; }
+    .log-entry.inject { color: #c084fc; }
+    .log-entry.success { color: #34d399; }
+  </style>
+</head>
+<body>
+  <div class="canvas-bg"></div>
+
+  <!-- Top Control Bar -->
+  <div class="top-bar">
+    <div class="top-title">
+      <span class="badge-live">2D Interactive Test</span>
+      HTUNG Bubble Hold-to-Eject/Inject
+    </div>
+
+    <!-- Mode Variations -->
+    <div class="preset-group">
+      <button class="preset-btn active" id="btn-var-a" onclick="setVariation('A')">A: Chuẩn 5s Radial</button>
+      <button class="preset-btn" id="btn-var-b" onclick="setVariation('B')">B: Tactical 3s Flick</button>
+      <button class="preset-btn" id="btn-var-c" onclick="setVariation('C')">C: 3D Orbit & Snap</button>
+    </div>
+
+    <!-- Speed Modifier for quick testing -->
+    <div class="time-selector">
+      <span>Thời gian giữ:</span>
+      <select id="hold-duration-select" onchange="updateDuration()">
+        <option value="2000" selected>2.0 giây (Theo yêu cầu của bạn)</option>
+        <option value="3000">3.0 giây (Tốc độ Pro)</option>
+        <option value="5000">5.0 giây (Bản 5s cũ)</option>
+        <option value="1000">1.0 giây (Cực Nhanh)</option>
+      </select>
+    </div>
+
+    <button class="reset-btn" onclick="resetCanvas()">Đặt lại Vị trí</button>
+  </div>
+
+  <!-- BONG BÓNG NỔI -->
+  <div class="bubble-wrapper" id="bubble-container">
+    <div class="bubble-header" id="bubble-header">
+      <div class="bubble-title-area">
+        <span>⋮⋮</span>
+        <span>BONG BÓNG NỔI (SWISS PRECISION GRID)</span>
+      </div>
+      <div class="bubble-controls">
+        <div class="bubble-btn active" id="b-btn-1">1</div>
+        <div class="bubble-btn" id="b-btn-2">2</div>
+        <div class="bubble-btn" id="b-btn-3">3</div>
+        <div class="bubble-btn" id="b-btn-t">T</div>
+      </div>
+    </div>
+
+    <div class="bubble-grid" id="bubble-grid">
+      <!-- Windows inside Bubble will be rendered here -->
+    </div>
+
+    <!-- Drop Zone Hint khi có cửa sổ ngoài được kéo vào -->
+    <div class="bubble-drop-hint" id="bubble-drop-hint">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2">
+        <path d="M12 4v12m-6-6l6 6 6-6M4 20h16"/>
+      </svg>
+      <div style="font-size: 13px; font-weight: 700; color: #38bdf8;">THẢ VÀO ĐÂY ĐỂ GIA NHẬP BONG BÓNG</div>
+      <div style="font-size: 11px; color: #94a3b8;">Hệ thống sẽ tự động xếp lưới cân bằng</div>
+    </div>
+  </div>
+
+  <!-- Free Floating Area (Cửa sổ ngoài bong bóng) -->
+  <div id="free-window-area"></div>
+
+  <!-- Instruction Bar -->
+  <div class="instruction-hud">
+    <div class="dot"></div>
+    <span id="instruction-text">
+      <strong>Thử nghiệm:</strong> Nhấn và <strong>GIỮ CHUỘT YÊN</strong> trên thanh tiêu đề của bất kỳ cửa sổ nào trong <strong>5 giây</strong> để kích hoạt chế độ Vứt / Quăng!
+    </span>
+  </div>
+
+  <!-- Event Logs -->
+  <div class="log-panel">
+    <div class="log-title">
+      <span>NHẬT KÝ TƯƠNG TÁC (REALTIME)</span>
+      <span style="cursor: pointer; color: #ef4444;" onclick="clearLogs()">Xóa</span>
+    </div>
+    <div class="log-list" id="log-list">
+      <div class="log-entry"><span class="time">00:00</span>Sẵn sàng kiểm thử tính năng giữ 5 giây.</div>
+    </div>
+  </div>
+
+  <script>
+    // State management
+    let HOLD_DURATION = 2000;
+    let currentVariation = 'A';
+
+    const initialWindows = [
+      { id: 'w1', title: 'TradingView • BTC/USDT', dot: 'red', inBubble: true, price: '$94,250', change: '+2.4%' },
+      { id: 'w2', title: 'CoinGlass • HeatMap & Liquidation', dot: 'green', inBubble: true, price: 'Liq $142M', change: '-0.8%' },
+      { id: 'w3', title: 'CoinGlass • Long/Short Ratio', dot: 'blue', inBubble: true, price: 'Ratio 1.45', change: 'Bullish' },
+      { id: 'w4', title: 'Google Chrome • Tin tức On-Chain', dot: 'purple', inBubble: false, x: 940, y: 120, price: 'FGI: 84', change: 'Greed' },
+      { id: 'w5', title: 'Lịch Kinh Tế Forex • CPI & FED', dot: 'green', inBubble: false, x: 940, y: 400, price: 'USD Event', change: '20:30' }
+    ];
+
+    let windows = JSON.parse(JSON.stringify(initialWindows));
+
+    // Hold Timer references
+    let holdTimer = null;
+    let holdInterval = null;
+    let holdStartTime = 0;
+    let currentHoldWindowId = null;
+    let activeStateWindowId = null; // Cửa sổ đang ở trạng thái Eject/Inject ready
+    let isDraggingWindow = false;
+    let dragStartX = 0, dragStartY = 0;
+    let winStartX = 0, winStartY = 0;
+
+    function log(msg, type = '') {
+      const list = document.getElementById('log-list');
+      const now = new Date();
+      const timeStr = now.toTimeString().split(' ')[0].substr(3);
+      const entry = document.createElement('div');
+      entry.className = `log-entry ${type}`;
+      entry.innerHTML = `<span class="time">${timeStr}</span>${msg}`;
+      list.prepend(entry);
+    }
+
+    function clearLogs() {
+      document.getElementById('log-list').innerHTML = '';
+    }
+
+    function setVariation(v) {
+      currentVariation = v;
+      document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById(`btn-var-${v.toLowerCase()}`).classList.add('active');
+
+      const select = document.getElementById('hold-duration-select');
+      if (v === 'B') {
+        select.value = "3000";
+        HOLD_DURATION = 3000;
+        log('Chuyển sang [Biến thể B: Tactical 3s Flick] - Thời gian giữ rút còn 3s', 'eject');
+      } else if (v === 'C') {
+        select.value = "5000";
+        HOLD_DURATION = 5000;
+        log('Chuyển sang [Biến thể C: 3D Orbit & Snap] - Có phễu trọng lực', 'inject');
+      } else {
+        select.value = "5000";
+        HOLD_DURATION = 5000;
+        log('Chuyển sang [Biến thể A: Chuẩn 5s Radial Hold]', 'success');
+      }
+      render();
+    }
+
+    function updateDuration() {
+      HOLD_DURATION = parseInt(document.getElementById('hold-duration-select').value);
+      log(`Đã chỉnh thời gian giữ: ${(HOLD_DURATION/1000).toFixed(1)} giây`);
+    }
+
+    function resetCanvas() {
+      windows = JSON.parse(JSON.stringify(initialWindows));
+      activeStateWindowId = null;
+      cancelHold();
+      render();
+      log('Đã đặt lại vị trí ban đầu của các cửa sổ.', 'success');
+    }
+
+    // Render toàn bộ giao diện
+    function render() {
+      const bubbleGrid = document.getElementById('bubble-grid');
+      const freeArea = document.getElementById('free-window-area');
+
+      bubbleGrid.innerHTML = '';
+      freeArea.innerHTML = '';
+
+      const inBubbleWins = windows.filter(w => w.inBubble);
+      const freeWins = windows.filter(w => !w.inBubble);
+
+      // Cập nhật số cột lưới bong bóng linh hoạt
+      if (inBubbleWins.length > 4) {
+        bubbleGrid.className = 'bubble-grid bubble-grid-3x2';
+      } else {
+        bubbleGrid.className = 'bubble-grid';
+      }
+
+      // Render cửa sổ trong bong bóng
+      inBubbleWins.forEach(win => {
+        const el = createWindowElement(win, true);
+        bubbleGrid.appendChild(el);
+      });
+
+      // Render cửa sổ ngoài bong bóng
+      freeWins.forEach(win => {
+        const el = createWindowElement(win, false);
+        freeArea.appendChild(el);
+      });
+    }
+
+    function createWindowElement(win, inBubble) {
+      const card = document.createElement('div');
+      card.className = `window-card ${inBubble ? '' : 'free-floating'}`;
+      card.id = `card-${win.id}`;
+
+      if (!inBubble) {
+        card.style.left = `${win.x}px`;
+        card.style.top = `${win.y}px`;
+      }
+
+      if (activeStateWindowId === win.id) {
+        if (inBubble) {
+          card.classList.add('state-eject-ready');
+        } else {
+          card.classList.add('state-inject-ready');
+        }
+      }
+
+      const strokeColor = inBubble ? '#f59e0b' : '#a855f7';
+
+      card.innerHTML = `
+        <div class="win-header" id="header-${win.id}">
+          <div class="win-title">
+            <span class="win-dot ${win.dot}"></span>
+            <span>${win.title}</span>
+          </div>
+          <span style="font-size: 10px; color: #64748b;">${inBubble ? 'Bong bóng' : 'Độc lập'}</span>
+        </div>
+        <div class="win-body">
+          <div class="chart-placeholder">
+            <div style="font-size: 14px; font-weight: 800; color: #fff;">${win.price}</div>
+            <div style="color: ${win.change.startsWith('+') ? '#10b981' : (win.change.startsWith('-') ? '#ef4444' : '#38bdf8')}; font-weight: 600;">
+              ${win.change}
+            </div>
+            <div class="mini-candles">
+              <div class="candle green" style="height: 18px;"></div>
+              <div class="candle red" style="height: 28px;"></div>
+              <div class="candle green" style="height: 22px;"></div>
+              <div class="candle green" style="height: 32px;"></div>
+              <div class="candle red" style="height: 14px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tag thông báo trạng thái -->
+        <div class="eject-tag">⚡ CẦM VỨT RA NGOÀI</div>
+        <div class="inject-tag">🚀 CẦM QUĂNG VÀO BONG BÓNG</div>
+
+        <!-- Vòng đếm ngược Giữ 5s -->
+        <div class="hold-ring-overlay" id="ring-${win.id}">
+          <svg class="hold-ring-svg" viewBox="0 0 80 80">
+            <circle class="hold-ring-bg" cx="40" cy="40" r="35"></circle>
+            <circle class="hold-ring-circle" id="circle-${win.id}" cx="40" cy="40" r="35" stroke="${strokeColor}"></circle>
+          </svg>
+          <div class="hold-ring-text" id="ring-text-${win.id}">5.0s</div>
+        </div>
+      `;
+
+      // Gắn sự kiện Mousedown trên Header
+      const header = card.querySelector('.win-header');
+      header.addEventListener('mousedown', (e) => onHeaderMouseDown(e, win));
+
+      return card;
+    }
+
+    // XỬ LÝ NHẤN VÀ GIỮ CHUỘT (HOLD DETECTION)
+    function onHeaderMouseDown(e, win) {
+      if (e.button !== 0) return; // Chỉ chuột trái
+      e.preventDefault();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let hasMovedBeyondThreshold = false;
+
+      // Nếu cửa sổ này ĐÃ ở trạng thái Eject hoặc Inject ready -> Bắt đầu kéo ngay
+      if (activeStateWindowId === win.id) {
+        startDragging(e, win);
+        return;
+      }
+
+      // Hủy mọi timer đang giữ khác
+      cancelHold();
+
+      currentHoldWindowId = win.id;
+      holdStartTime = Date.now();
+
+      const ringOverlay = document.getElementById(`ring-${win.id}`);
+      const ringCircle = document.getElementById(`circle-${win.id}`);
+      const ringText = document.getElementById(`ring-text-${win.id}`);
+
+      if (ringOverlay) ringOverlay.classList.add('active');
+
+      log(`[Đang giữ] Cửa sổ "${win.title}" (${win.inBubble ? 'trong bong bóng' : 'ngoài bong bóng'})...`);
+
+      // Cập nhật vòng tròn tiến trình (Interval)
+      holdInterval = setInterval(() => {
+        const elapsed = Date.now() - holdStartTime;
+        const progress = Math.min(1, elapsed / HOLD_DURATION);
+        const remaining = Math.max(0, (HOLD_DURATION - elapsed) / 1000);
+
+        if (ringCircle) {
+          const circumference = 2 * Math.PI * 35; // ~220
+          ringCircle.style.strokeDashoffset = circumference * (1 - progress);
+        }
+        if (ringText) {
+          ringText.innerText = `${remaining.toFixed(1)}s`;
+        }
+      }, 50);
+
+      // Khi đủ 5 giây (hoặc HOLD_DURATION)
+      holdTimer = setTimeout(() => {
+        triggerHoldComplete(win);
+      }, HOLD_DURATION);
+
+      // Lắng nghe di chuyển để hủy nếu người dùng di chuột quá sớm (>6px)
+      function onMouseMove(moveEvent) {
+        const dx = Math.abs(moveEvent.clientX - startX);
+        const dy = Math.abs(moveEvent.clientY - startY);
+        if (dx > 6 || dy > 6) {
+          hasMovedBeyondThreshold = true;
+          cancelHold();
+          document.removeEventListener('mousemove', onMouseMove);
+          document.removeEventListener('mouseup', onMouseUp);
+        }
+      }
+
+      function onMouseUp() {
+        if (!hasMovedBeyondThreshold && Date.now() - holdStartTime < HOLD_DURATION) {
+          cancelHold();
+          log(`Đã nhả chuột trước khi đủ ${(HOLD_DURATION/1000).toFixed(1)}s. Hủy kích hoạt.`);
+        }
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onMouseUp);
+      }
+
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+    }
+
+    function cancelHold() {
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      if (holdInterval) {
+        clearInterval(holdInterval);
+        holdInterval = null;
+      }
+      if (currentHoldWindowId) {
+        const ringOverlay = document.getElementById(`ring-${currentHoldWindowId}`);
+        if (ringOverlay) ringOverlay.classList.remove('active');
+        currentHoldWindowId = null;
+      }
+    }
+
+    // KHI ĐỦ 5 GIÂY: KÍCH HOẠT CHẾ ĐỘ
+    function triggerHoldComplete(win) {
+      cancelHold();
+      activeStateWindowId = win.id;
+
+      if (win.inBubble) {
+        log(`⚡ [THÀNH CÔNG] Đã giữ đủ 5s! Cửa sổ "${win.title}" đã kích hoạt: CÓ THỂ CẦM VỨT RA KHỎI BONG BÓNG!`, 'eject');
+        document.getElementById('instruction-text').innerHTML = 
+          `<strong style="color: #f59e0b;">⚡ ĐÃ KÍCH HOẠT VỨT RA:</strong> Hãy giữ và kéo cửa sổ ra ngoài viền bong bóng rồi thả tay!`;
+      } else {
+        log(`🚀 [THÀNH CÔNG] Đã giữ đủ 5s! Cửa sổ "${win.title}" đã kích hoạt: CÓ THỂ CẦM QUĂNG VÀO BONG BÓNG!`, 'inject');
+        document.getElementById('instruction-text').innerHTML = 
+          `<strong style="color: #c084fc;">🚀 ĐÃ KÍCH HOẠT GIA NHẬP:</strong> Hãy kéo cửa sổ này quăng vào bên trong khung bong bóng!`;
+        document.getElementById('bubble-drop-hint').classList.add('show');
+      }
+
+      render();
+    }
+
+    // KÉO THẢ (DRAG & DROP)
+    function startDragging(e, win) {
+      isDraggingWindow = true;
+      const card = document.getElementById(`card-${win.id}`);
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+
+      const rect = card.getBoundingClientRect();
+      let currentLeft = rect.left;
+      let currentTop = rect.top;
+
+      // Nếu đang trong bong bóng mà bắt đầu kéo: tạm thời tách vị trí tuyệt đối để kéo mượt
+      if (win.inBubble) {
+        card.style.position = 'fixed';
+        card.style.left = `${currentLeft}px`;
+        card.style.top = `${currentTop}px`;
+        card.style.width = `${rect.width}px`;
+        card.style.height = `${rect.height}px`;
+        card.style.zIndex = '999';
+        document.body.appendChild(card);
+      } else {
+        card.style.zIndex = '999';
+      }
+
+      const bubbleWrapper = document.getElementById('bubble-container');
+      const bubbleRect = bubbleWrapper.getBoundingClientRect();
+
+      function onDragMove(ev) {
+        const dx = ev.clientX - dragStartX;
+        const dy = ev.clientY - dragStartY;
+
+        card.style.left = `${currentLeft + dx}px`;
+        card.style.top = `${currentTop + dy}px`;
+
+        // Kiểm tra xem vị trí chuột có nằm trong vùng bong bóng không
+        const isInsideBubble = (
+          ev.clientX >= bubbleRect.left &&
+          ev.clientX <= bubbleRect.right &&
+          ev.clientY >= bubbleRect.top &&
+          ev.clientY <= bubbleRect.bottom
+        );
+
+        if (!win.inBubble) {
+          if (isInsideBubble) {
+            bubbleWrapper.classList.add('drag-over-active');
+          } else {
+            bubbleWrapper.classList.remove('drag-over-active');
+          }
+        }
+      }
+
+      function onDragEnd(ev) {
+        isDraggingWindow = false;
+        document.removeEventListener('mousemove', onDragMove);
+        document.removeEventListener('mouseup', onDragEnd);
+        bubbleWrapper.classList.remove('drag-over-active');
+        document.getElementById('bubble-drop-hint').classList.remove('show');
+
+        const isInsideBubble = (
+          ev.clientX >= bubbleRect.left &&
+          ev.clientX <= bubbleRect.right &&
+          ev.clientY >= bubbleRect.top &&
+          ev.clientY <= bubbleRect.bottom
+        );
+
+        // TH 1: Cửa sổ đang TRONG bong bóng -> Bị kéo VỨT RA NGOÀI
+        if (win.inBubble) {
+          if (!isInsideBubble) {
+            win.inBubble = false;
+            win.x = ev.clientX - 190;
+            win.y = ev.clientY - 20;
+            activeStateWindowId = null;
+            log(`🎉 ĐÃ VỨT THÀNH CÔNG: "${win.title}" đã tách khỏi bong bóng thành cửa sổ độc lập!`, 'success');
+            document.getElementById('instruction-text').innerHTML = 
+              `<strong>Hoàn tất:</strong> Cửa sổ đã được vứt ra ngoài thành công! Bong bóng tự động co cụm lưới.`;
+          } else {
+            log(`Bạn thả cửa sổ vẫn bên trong bong bóng. Đặt lại vị trí ban đầu.`, 'eject');
+          }
+        } 
+        // TH 2: Cửa sổ NGOÀI bong bóng -> Được kéo QUĂNG VÀO BONG BÓNG
+        else {
+          if (isInsideBubble) {
+            win.inBubble = true;
+            activeStateWindowId = null;
+            log(`🎯 ĐÃ QUĂNG VÀO THÀNH CÔNG: "${win.title}" đã gia nhập vào Bong bóng nổi!`, 'success');
+            document.getElementById('instruction-text').innerHTML = 
+              `<strong>Hoàn tất:</strong> Cửa sổ đã được quăng vào bong bóng thành công! Lưới tự động mở rộng.`;
+          } else {
+            win.x = ev.clientX - 190;
+            win.y = ev.clientY - 20;
+            log(`Bạn thả cửa sổ ở ngoài bong bóng. Cửa sổ giữ nguyên vị trí độc lập.`);
+          }
+        }
+
+        render();
+      }
+
+      document.addEventListener('mousemove', onDragMove);
+      document.addEventListener('mouseup', onDragEnd);
+    }
+
+    // Khởi chạy ban đầu
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-electron/
+release/
+htung-rust/src-tauri/target/
+*.tsbuildinfo
+
+# Binaries & installers (rebuilt from source)
+*.exe
+*.msi
+*.dll
+*.pdb
+*.lib
+*.exp
+
+# Logs & OS / editor junk
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tmp
+*.bak

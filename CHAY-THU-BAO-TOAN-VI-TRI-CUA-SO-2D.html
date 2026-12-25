@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HTUNG - Khắc phục Lỗi Reset Vị Trí Cửa Sổ Khi Thêm Cửa Sổ Mới</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+    body {
+      background-color: #08090d;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+    }
+    .canvas-bg {
+      position: absolute;
+      inset: 0;
+      background-image: 
+        radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+        linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+      background-size: 32px 32px, 128px 128px, 128px 128px;
+      pointer-events: none;
+    }
+
+    /* Top Control Bar */
+    .top-bar {
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 1000;
+      background: rgba(15, 18, 26, 0.92);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 9999px;
+      padding: 8px 20px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+    }
+    .top-title {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge-test {
+      background: #38bdf8;
+      color: #000;
+      font-size: 9px;
+      font-weight: 800;
+      padding: 2px 6px;
+      border-radius: 10px;
+    }
+    .mode-toggle {
+      display: flex;
+      background: rgba(0, 0, 0, 0.5);
+      padding: 3px;
+      border-radius: 20px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .mode-btn {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      padding: 6px 14px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      border-radius: 16px;
+      transition: all 0.2s;
+    }
+    .mode-btn.active.old {
+      background: #ef4444;
+      color: #ffffff;
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.5);
+    }
+    .mode-btn.active.new {
+      background: #10b981;
+      color: #000000;
+      box-shadow: 0 0 12px rgba(16, 185, 129, 0.5);
+    }
+    .action-btn {
+      background: rgba(56, 189, 248, 0.15);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #38bdf8;
+      padding: 6px 14px;
+      border-radius: 16px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.2s;
+    }
+    .action-btn:hover {
+      background: rgba(56, 189, 248, 0.3);
+      color: #ffffff;
+    }
+    .reset-btn {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #94a3b8;
+      padding: 6px 12px;
+      border-radius: 16px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .reset-btn:hover {
+      background: rgba(255, 255, 255, 0.15);
+      color: #fff;
+    }
+
+    /* Canvas Area */
+    .workspace-area {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+
+    /* Window Card */
+    .window-card {
+      position: absolute;
+      background: rgba(18, 22, 31, 0.95);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s, border-color 0.2s;
+    }
+    .window-card.is-customized {
+      border-color: rgba(56, 189, 248, 0.5);
+    }
+    .window-card.just-added {
+      animation: pulseAdd 0.8s ease-out;
+      border-color: #10b981 !important;
+      box-shadow: 0 0 30px rgba(16, 185, 129, 0.6) !important;
+    }
+    @keyframes pulseAdd {
+      0% { transform: scale(0.9); opacity: 0; }
+      50% { transform: scale(1.03); opacity: 1; }
+      100% { transform: scale(1); }
+    }
+
+    .win-header {
+      height: 30px;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      cursor: grab;
+    }
+    .win-header:active {
+      cursor: grabbing;
+    }
+    .win-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .win-badge-custom {
+      font-size: 9px;
+      font-weight: 700;
+      background: rgba(56, 189, 248, 0.2);
+      color: #38bdf8;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    .win-close-btn {
+      color: #64748b;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .win-close-btn:hover {
+      color: #ef4444;
+    }
+
+    .win-body {
+      flex: 1;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: #0d1017;
+      color: #94a3b8;
+      font-size: 11px;
+    }
+    .chart-box {
+      flex: 1;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px dashed rgba(255, 255, 255, 0.06);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .coords-tag {
+      font-family: monospace;
+      font-size: 10px;
+      color: #64748b;
+    }
+
+    /* Resize Handle */
+    .resize-handle {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      width: 14px;
+      height: 14px;
+      cursor: se-resize;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      opacity: 0.5;
+    }
+    .resize-handle::after {
+      content: '';
+      width: 6px;
+      height: 6px;
+      border-right: 2px solid #94a3b8;
+      border-bottom: 2px solid #94a3b8;
+    }
+
+    /* Info HUD */
+    .info-hud {
+      position: absolute;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(13, 16, 23, 0.94);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 12px 28px;
+      border-radius: 14px;
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7);
+      z-index: 1000;
+    }
+    .status-pill {
+      padding: 3px 10px;
+      border-radius: 12px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .status-pill.old { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
+    .status-pill.new { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
+
+    /* Event Log Panel */
+    .log-panel {
+      position: absolute;
+      bottom: 24px;
+      right: 24px;
+      width: 340px;
+      background: rgba(15, 18, 26, 0.92);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 11px;
+      max-height: 180px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      z-index: 1000;
+    }
+    .log-title {
+      font-weight: 700;
+      color: #94a3b8;
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 4px;
+    }
+    .log-list {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .log-entry {
+      color: #cbd5e1;
+      font-family: monospace;
+      font-size: 10.5px;
+      line-height: 1.4;
+    }
+    .log-entry.warn { color: #f87171; }
+    .log-entry.success { color: #34d399; }
+  </style>
+</head>
+<body>
+  <div class="canvas-bg"></div>
+
+  <!-- Top Bar -->
+  <div class="top-bar">
+    <div class="top-title">
+      <span class="badge-test">2D Testbench</span>
+      Bảo Toàn Vị Trí Cửa Sổ Cá Nhân
+    </div>
+
+    <!-- Toggle Behavior -->
+    <div class="mode-toggle">
+      <button class="mode-btn old" id="btn-old" onclick="setMode('old')">
+        ❌ Cơ Chế Cũ (Bị Reset Lưới)
+      </button>
+      <button class="mode-btn new active" id="btn-new" onclick="setMode('new')">
+        ✅ Cơ Chế Mới (Bảo Toàn 100%)
+      </button>
+    </div>
+
+    <!-- Add Window Action -->
+    <button class="action-btn" onclick="addNewWindow()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+        <line x1="12" y1="5" x2="12" y2="19"></line>
+        <line x1="5" y1="12" x2="19" y2="12"></line>
+      </svg>
+      + Thêm Cửa Sổ Mới
+    </button>
+
+    <button class="reset-btn" onclick="resetDefaults()">Đặt Lại Vị Trí Gốc</button>
+  </div>
+
+  <!-- Workspace Canvas -->
+  <div class="workspace-area" id="workspace"></div>
+
+  <!-- Instructions HUD -->
+  <div class="info-hud">
+    <div class="status-pill new" id="mode-pill">CƠ CHẾ MỚI ĐANG BẬT</div>
+    <span id="hud-desc">
+      <strong>Thử nghiệm:</strong> Hãy <strong>kéo hoặc resize</strong> các cửa sổ theo sở thích của bạn, sau đó bấm <strong>"+ Thêm Cửa Sổ Mới"</strong> để xem vị trí có bị reset không!
+    </span>
+  </div>
+
+  <!-- Realtime Logs -->
+  <div class="log-panel">
+    <div class="log-title">
+      <span>NHẬT KÝ TỌA ĐỘ REALTIME</span>
+      <span style="cursor: pointer; color: #ef4444;" onclick="clearLogs()">Xóa</span>
+    </div>
+    <div class="log-list" id="log-list">
+      <div class="log-entry">Sẵn sàng thử nghiệm bảo toàn vị trí.</div>
+    </div>
+  </div>
+
+  <script>
+    let mode = 'new'; // 'old' (reset) vs 'new' (preserve)
+
+    const initialWindows = [
+      { id: '1', title: 'TradingView • BTC/USDT', x: 80, y: 90, width: 380, height: 260, isCustom: false },
+      { id: '2', title: 'CoinGlass • Liquidation', x: 480, y: 90, width: 380, height: 260, isCustom: false },
+      { id: '3', title: 'CoinGlass • Orderbook', x: 880, y: 90, width: 380, height: 260, isCustom: false },
+      { id: '4', title: 'Velo • Futures Cumulative', x: 80, y: 370, width: 380, height: 260, isCustom: false },
+      { id: '5', title: 'CoinGlass • Long/Short Ratio', x: 480, y: 370, width: 380, height: 260, isCustom: false },
+    ];
+
+    let windows = JSON.parse(JSON.stringify(initialWindows));
+    let nextWindowCount = 6;
+
+    function log(msg, type = '') {
+      const list = document.getElementById('log-list');
+      const now = new Date();
+      const timeStr = now.toTimeString().split(' ')[0].substr(3);
+      const entry = document.createElement('div');
+      entry.className = `log-entry ${type}`;
+      entry.innerHTML = `<span style="color: #64748b; margin-right: 6px;">${timeStr}</span>${msg}`;
+      list.prepend(entry);
+    }
+
+    function clearLogs() {
+      document.getElementById('log-list').innerHTML = '';
+    }
+
+    function setMode(newMode) {
+      mode = newMode;
+      document.getElementById('btn-old').classList.toggle('active', mode === 'old');
+      document.getElementById('btn-new').classList.toggle('active', mode === 'new');
+      const pill = document.getElementById('mode-pill');
+      const desc = document.getElementById('hud-desc');
+
+      if (mode === 'old') {
+        pill.className = 'status-pill old';
+        pill.innerText = 'CƠ CHẾ CŨ (LỖI)';
+        desc.innerHTML = '<span style="color: #fca5a5;">Mô phỏng lỗi:</span> Khi bấm thêm cửa sổ mới, hệ thống sẽ tự động ép chia lại lưới, <strong>xóa sạch vị trí cá nhân</strong> của bạn!';
+        log('Chuyển sang [Cơ chế cũ]: Sẽ reset lại toàn bộ vị trí khi thêm cửa sổ.', 'warn');
+      } else {
+        pill.className = 'status-pill new';
+        pill.innerText = 'CƠ CHẾ MỚI (BẢO TOÀN)';
+        desc.innerHTML = '<span style="color: #6ee7b7;">Bảo toàn tối đa:</span> Bấm thêm cửa sổ mới, <strong>100% vị trí & kích thước cũ giữ nguyên vẹn</strong>, cửa sổ mới đặt ở khoảng trống đệm!';
+        log('Chuyển sang [Cơ chế mới]: Bảo toàn 100% vị trí cá nhân đã chỉnh.', 'success');
+      }
+    }
+
+    function resetDefaults() {
+      windows = JSON.parse(JSON.stringify(initialWindows));
+      nextWindowCount = 6;
+      render();
+      log('Đã đặt lại vị trí ban đầu của 5 cửa sổ mẫu.');
+    }
+
+    // THÊM CỬA SỔ MỚI
+    function addNewWindow() {
+      const newId = String(nextWindowCount++);
+      const newTitle = `Cửa Sổ Mới #${newId} (Google Chrome / News)`;
+
+      if (mode === 'old') {
+        // CƠ CHẾ CŨ: Reset toàn bộ các cửa sổ cũ về lưới template cứng!
+        log(`❌ [LỖI CŨ] Thêm cửa sổ #${newId}: TẤT CẢ vị trí cửa sổ cũ bị reset về lưới mặc định!`, 'warn');
+        windows = windows.map((w, idx) => {
+          const col = idx % 3;
+          const row = Math.floor(idx / 3);
+          return {
+            ...w,
+            x: 80 + col * 400,
+            y: 90 + row * 280,
+            width: 380,
+            height: 260,
+            isCustom: false // Mất cờ cá nhân
+          };
+        });
+
+        // Cửa sổ mới thêm vào cuối lưới
+        const newIdx = windows.length;
+        const col = newIdx % 3;
+        const row = Math.floor(newIdx / 3);
+        windows.push({
+          id: newId,
+          title: newTitle,
+          x: 80 + col * 400,
+          y: 90 + row * 280,
+          width: 380,
+          height: 260,
+          isCustom: false,
+          isNew: true
+        });
+      } else {
+        // CƠ CHẾ MỚI: BẢO TOÀN 100% VỊ TRÍ VÀ KÍCH THƯỚC CỦA CỬA SỔ HIỆN CÓ!
+        log(`✅ [CƠ CHẾ MỚI] Thêm cửa sổ #${newId}: 100% vị trí các cửa sổ cũ được BẢO TOÀN NGUYÊN VẸN!`, 'success');
+
+        // Tìm vị trí đệm thông minh ngoài cùng bên phải hoặc khoảng trống thoáng
+        const maxX = Math.max(...windows.map(w => w.x + w.width));
+        const minY = Math.min(...windows.map(w => w.y));
+        let candX = maxX + 24;
+        let candY = minY;
+
+        // Nếu vượt quá màn hình bên phải -> xếp xuống hàng dưới hoặc lệch tầng
+        if (candX + 380 > window.innerWidth - 40) {
+          candX = Math.min(...windows.map(w => w.x));
+          candY = Math.max(...windows.map(w => w.y + w.height)) + 24;
+        }
+
+        windows.push({
+          id: newId,
+          title: newTitle,
+          x: candX,
+          y: candY,
+          width: 380,
+          height: 260,
+          isCustom: true,
+          isNew: true
+        });
+      }
+
+      render();
+    }
+
+    function removeWindow(id) {
+      windows = windows.filter(w => w.id !== id);
+      render();
+      log(`Đã đóng cửa sổ #${id}. Các cửa sổ khác giữ nguyên vị trí.`);
+    }
+
+    // Render Canvas
+    function render() {
+      const container = document.getElementById('workspace');
+      container.innerHTML = '';
+
+      windows.forEach(win => {
+        const card = document.createElement('div');
+        card.className = `window-card ${win.isCustom ? 'is-customized' : ''} ${win.isNew ? 'just-added' : ''}`;
+        card.id = `win-${win.id}`;
+        card.style.left = `${win.x}px`;
+        card.style.top = `${win.y}px`;
+        card.style.width = `${win.width}px`;
+        card.style.height = `${win.height}px`;
+
+        card.innerHTML = `
+          <div class="win-header" id="hdr-${win.id}">
+            <div class="win-title">
+              <span>●</span>
+              <span>${win.title}</span>
+              ${win.isCustom ? '<span class="win-badge-custom">Vị trí cá nhân</span>' : ''}
+            </div>
+            <span class="win-close-btn" onclick="removeWindow('${win.id}')">✕</span>
+          </div>
+          <div class="win-body">
+            <div class="chart-box">
+              <div style="font-weight: 700; color: #fff;">VÙNG BIỂU ĐỒ NẾN</div>
+              <div class="coords-tag">Tọa độ: (${win.x}, ${win.y}) • Kích thước: ${win.width}x${win.height}</div>
+            </div>
+            <div style="font-size: 10px; color: #64748b;">
+              ${win.isCustom ? '🔒 Đã tùy chỉnh: Tuyệt đối không bị reset khi thêm cửa sổ mới' : 'Kéo thanh tiêu đề hoặc góc dưới để chỉnh vị trí'}
+            </div>
+          </div>
+          <div class="resize-handle" id="res-${win.id}"></div>
+        `;
+
+        // Kéo thả di chuyển (Drag)
+        const header = card.querySelector('.win-header');
+        header.addEventListener('mousedown', (e) => onDragStart(e, win));
+
+        // Resize
+        const resizer = card.querySelector('.resize-handle');
+        resizer.addEventListener('mousedown', (e) => onResizeStart(e, win));
+
+        container.appendChild(card);
+      });
+    }
+
+    // DRAG LOGIC
+    function onDragStart(e, win) {
+      if (e.target.classList.contains('win-close-btn')) return;
+      e.preventDefault();
+      const card = document.getElementById(`win-${win.id}`);
+      card.style.zIndex = '999';
+
+      const startMouseX = e.clientX;
+      const startMouseY = e.clientY;
+      const startWinX = win.x;
+      const startWinY = win.y;
+
+      function onMouseMove(moveEvent) {
+        const dx = moveEvent.clientX - startMouseX;
+        const dy = moveEvent.clientY - startMouseY;
+        win.x = Math.max(10, startWinX + dx);
+        win.y = Math.max(60, startWinY + dy);
+        win.isCustom = true; // Đánh dấu đã được người dùng tùy chỉnh cá nhân
+
+        card.style.left = `${win.x}px`;
+        card.style.top = `${win.y}px`;
+        const coords = card.querySelector('.coords-tag');
+        if (coords) coords.innerText = `Tọa độ: (${win.x}, ${win.y}) • Kích thước: ${win.width}x${win.height}`;
+      }
+
+      function onMouseUp() {
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onMouseUp);
+        card.style.zIndex = '';
+        render();
+        log(`Đã di chuyển "${win.title}" tới (${win.x}, ${win.y}) [Lưu vị trí cá nhân]`);
+      }
+
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+    }
+
+    // RESIZE LOGIC
+    function onResizeStart(e, win) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = document.getElementById(`win-${win.id}`);
+      card.style.zIndex = '999';
+
+      const startMouseX = e.clientX;
+      const startMouseY = e.clientY;
+      const startW = win.width;
+      const startH = win.height;
+
+      function onMouseMove(moveEvent) {
+        const dw = moveEvent.clientX - startMouseX;
+        const dh = moveEvent.clientY - startMouseY;
+        win.width = Math.max(260, startW + dw);
+        win.height = Math.max(180, startH + dh);
+        win.isCustom = true;
+
+        card.style.width = `${win.width}px`;
+        card.style.height = `${win.height}px`;
+        const coords = card.querySelector('.coords-tag');
+        if (coords) coords.innerText = `Tọa độ: (${win.x}, ${win.y}) • Kích thước: ${win.width}x${win.height}`;
+      }
+
+      function onMouseUp() {
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onMouseUp);
+        card.style.zIndex = '';
+        render();
+        log(`Đã resize "${win.title}" thành ${win.width}x${win.height} [Lưu kích thước cá nhân]`);
+      }
+
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+    }
+
+    render();
+  </script>
+</body>
+</html>
