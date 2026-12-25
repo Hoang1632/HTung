@@ -68,6 +68,7 @@ export interface WebviewSpawnArgs {
   width: number;
   height: number;
   zoomFactor?: number;
+  zOrder?: number;
 }
 
 export interface WebviewSetBoundsArgs {
@@ -78,6 +79,8 @@ export interface WebviewSetBoundsArgs {
   height: number;
   visible: boolean;
   zoomFactor?: number;
+  zOrder?: number;
+  suspendWhenHidden?: boolean;
 }
 
 export interface WebviewUnfreezeArgs {
@@ -88,6 +91,7 @@ export interface WebviewUnfreezeArgs {
   height: number;
   zoomFactor?: number;
   fallbackUrl?: string;
+  zOrder?: number;
 }
 
 export interface WebviewNavigatedPayload {
@@ -95,11 +99,13 @@ export interface WebviewNavigatedPayload {
   url: string;
   canGoBack?: boolean;
   canGoForward?: boolean;
+  generation?: number;
 }
 
 export interface WebviewLoadingPayload {
   id: string;
   isLoading: boolean;
+  generation?: number;
 }
 
 // ============================================================================
@@ -172,9 +178,9 @@ export async function openExternal(targetUrl: string): Promise<{ ok: boolean }> 
 
 export async function webviewSpawn(
   args: WebviewSpawnArgs
-): Promise<{ ok: boolean; id: string }> {
+): Promise<{ ok: boolean; id: string; generation?: number }> {
   if (!isTauriRuntime()) return { ok: false, id: args.id };
-  return invoke<{ ok: boolean; id: string }>('webview_spawn', { ...args });
+  return invoke<{ ok: boolean; id: string; generation?: number }>('webview_spawn', { ...args });
 }
 
 export async function webviewSetBounds(

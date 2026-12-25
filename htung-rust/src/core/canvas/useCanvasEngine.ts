@@ -62,16 +62,24 @@ export function useCanvasEngine({
   }, [pan, zoom]);
 
   /**
-   * Căn giữa màn hình về trung tâm không gian (10400, 10200)
+   * Căn giữa / Fit toàn bộ hoặc cụm cửa sổ vào vùng làm việc khả dụng (không ghi đè tọa độ world)
    */
-  const resetView = useCallback(() => {
-    setZoom(1);
-    setPan({
-      x: window.innerWidth / 2 - 10400,
-      y: window.innerHeight / 2 - 10200,
-    });
-    setActiveLayout('free');
-  }, []);
+  const resetView = useCallback(
+    (fitViewport?: ViewportState) => {
+      if (fitViewport) {
+        setZoom(fitViewport.zoom);
+        setPan(fitViewport.pan);
+      } else {
+        setZoom(1);
+        setPan({
+          x: Math.round(window.innerWidth / 2 - 10400),
+          y: Math.round(window.innerHeight / 2 - 10200),
+        });
+      }
+      setActiveLayout('free');
+    },
+    []
+  );
 
   /**
    * Dịch chuyển viewport theo bước di chuyển

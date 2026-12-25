@@ -1,16 +1,28 @@
 // OWNED BY: @backend
-// Tauri IPC Commands implementing .crewcode/collab/CONTRACT.md
+// Tauri IPC Commands implementing .crewcode/collab/CONTRACT.md + strict main-webview caller checks
 
 use crate::forex::ForexCacheState;
 use crate::memory::{run_clean_memory, CleanMemoryResult};
 use crate::storage::{load_workspace_from_dir, log_crash, save_workspace_to_dir};
-use crate::webview_mgr::WebviewManager;
+use crate::webview_mgr::{redact_url_for_log, WebviewManager};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, Webview};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
+
+/// [P1-10] Enforce that ONLY the trusted local `"main"` shell webview may invoke app IPC commands.
+/// Child webviews (`wv-*`) hosting external third-party pages are unconditionally rejected.
+pub fn ensure_trusted_caller(webview: &Webview) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err(format!(
+            "Unauthorized IPC caller webview: {}",
+            webview.label()
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Serialize)]
 pub struct OkResponse {
@@ -18,9 +30,11 @@ pub struct OkResponse {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpawnResponse {
     pub ok: bool,
     pub id: String,
+    pub generation: u64,
 }
 
 #[derive(Serialize)]
@@ -39,17 +53,27 @@ pub struct UnfreezeResponse {
 }
 
 #[tauri::command]
-pub fn load_workspace(app: AppHandle, account_id: Option<String>) -> Option<Value> {
-    let dir = app.path().app_data_dir().ok()?;
-    load_workspace_from_dir(&dir, account_id.as_deref())
+pub fn load_workspace(
+    webview: Webview,
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<Option<Value>, String> {
+    ensure_trusted_caller(&webview)?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app_data_dir error: {e}"))?;
+    Ok(load_workspace_from_dir(&dir, account_id.as_deref()))
 }
 
 #[tauri::command]
 pub fn save_workspace(
+    webview: Webview,
     app: AppHandle,
     account_id: Option<String>,
     data: Value,
 ) -> Result<OkResponse, String> {
+    ensure_trusted_caller(&webview)?;
     let dir = app
         .path()
         .app_data_dir()
@@ -62,20 +86,31 @@ pub fn save_workspace(
 }
 
 #[tauri::command]
-pub async fn fetch_forex_calendar(forex: State<'_, ForexCacheState>) -> Result<Value, String> {
+pub async fn fetch_forex_calendar(
+    webview: Webview,
+    forex: State<'_, ForexCacheState>,
+) -> Result<Value, String> {
+    ensure_trusted_caller(&webview)?;
     Ok(forex.fetch_calendar().await)
 }
 
 #[tauri::command]
 pub fn clean_memory(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
-) -> CleanMemoryResult {
-    run_clean_memory(&app, &wv_mgr)
+) -> Result<CleanMemoryResult, String> {
+    ensure_trusted_caller(&webview)?;
+    Ok(run_clean_memory(&app, &wv_mgr))
 }
 
 #[tauri::command]
-pub fn open_external(app: AppHandle, target_url: String) -> Result<OkResponse, String> {
+pub fn open_external(
+    webview: Webview,
+    app: AppHandle,
+    target_url: String,
+) -> Result<OkResponse, String> {
+    ensure_trusted_caller(&webview)?;
     let trimmed = target_url.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -83,13 +118,14 @@ pub fn open_external(app: AppHandle, target_url: String) -> Result<OkResponse, S
     }
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
-        .map_err(|e| format!("open_external failed: {e}"))?;
+        .map_err(|e| format!("open_external failed ({}): {e}", redact_url_for_log(trimmed)))?;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn webview_spawn(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
@@ -99,14 +135,21 @@ pub fn webview_spawn(
     width: f64,
     height: f64,
     zoom_factor: Option<f64>,
+    z_order: Option<i32>,
 ) -> Result<SpawnResponse, String> {
-    wv_mgr.spawn(&app, &id, &url, x, y, width, height, zoom_factor)?;
-    Ok(SpawnResponse { ok: true, id })
+    ensure_trusted_caller(&webview)?;
+    let generation = wv_mgr.spawn(&app, &id, &url, x, y, width, height, zoom_factor, z_order)?;
+    Ok(SpawnResponse {
+        ok: true,
+        id,
+        generation,
+    })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn webview_set_bounds(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
@@ -116,39 +159,59 @@ pub fn webview_set_bounds(
     height: f64,
     visible: bool,
     zoom_factor: Option<f64>,
+    z_order: Option<i32>,
+    suspend_when_hidden: Option<bool>,
 ) -> Result<OkResponse, String> {
-    wv_mgr.set_bounds(&app, &id, x, y, width, height, visible, zoom_factor)?;
+    ensure_trusted_caller(&webview)?;
+    wv_mgr.set_bounds(
+        &app,
+        &id,
+        x,
+        y,
+        width,
+        height,
+        visible,
+        zoom_factor,
+        z_order,
+        suspend_when_hidden,
+    )?;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
 pub fn webview_navigate(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
     url: String,
 ) -> Result<OkResponse, String> {
+    ensure_trusted_caller(&webview)?;
     wv_mgr.navigate(&app, &id, &url)?;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
 pub fn webview_action(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
     action: String,
 ) -> Result<OkResponse, String> {
+    ensure_trusted_caller(&webview)?;
     wv_mgr.action(&app, &id, &action)?;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
 pub fn webview_freeze(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
 ) -> Result<FreezeResponse, String> {
+    ensure_trusted_caller(&webview)?;
     let last_url = wv_mgr.freeze(&app, &id)?;
     Ok(FreezeResponse { ok: true, last_url })
 }
@@ -156,6 +219,7 @@ pub fn webview_freeze(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn webview_unfreeze(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
@@ -165,7 +229,9 @@ pub fn webview_unfreeze(
     height: f64,
     zoom_factor: Option<f64>,
     fallback_url: Option<String>,
+    z_order: Option<i32>,
 ) -> Result<UnfreezeResponse, String> {
+    ensure_trusted_caller(&webview)?;
     let url = wv_mgr.unfreeze(
         &app,
         &id,
@@ -175,6 +241,7 @@ pub fn webview_unfreeze(
         height,
         zoom_factor,
         fallback_url.as_deref(),
+        z_order,
     )?;
     Ok(UnfreezeResponse {
         ok: url.is_some(),
@@ -184,10 +251,12 @@ pub fn webview_unfreeze(
 
 #[tauri::command]
 pub fn webview_close(
+    webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
 ) -> Result<OkResponse, String> {
+    ensure_trusted_caller(&webview)?;
     wv_mgr.close(&app, &id)?;
     Ok(OkResponse { ok: true })
 }
