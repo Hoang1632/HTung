@@ -18,12 +18,18 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // Share the same local data directory as the main WebView2 so all child webviews
-            // reuse one Chromium Browser/GPU process (~350-400 MB RAM saved) while persisting cookies.
-            let local_data_dir = app
-                .path()
-                .app_local_data_dir()
-                .or_else(|_| app.path().app_data_dir())
-                .unwrap_or_else(|_| std::env::temp_dir().join("htung-rust"));
+            // reuse one Chromium Browser/GPU process while persisting cookies.
+            let local_data_dir = std::env::var("HTUNG_LOCAL_DATA_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    app.path()
+                        .app_local_data_dir()
+                        .or_else(|_| app.path().app_data_dir())
+                        .unwrap_or_else(|_| std::env::temp_dir().join("htung-rust"))
+                });
 
             let wv_mgr = Arc::new(WebviewManager::new(local_data_dir));
             app.manage(wv_mgr);
@@ -37,6 +43,16 @@ pub fn run() {
 
             start_periodic_cleaner(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::Destroyed = event {
+                    if let Some(wv_mgr) = window.app_handle().try_state::<Arc<WebviewManager>>() {
+                        wv_mgr.close_all(window.app_handle());
+                    }
+                    window.app_handle().exit(0);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::load_workspace,

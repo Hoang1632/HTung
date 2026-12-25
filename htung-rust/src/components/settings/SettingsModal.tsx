@@ -56,13 +56,28 @@ const ACCOUNT_ICON = (
 );
 
 const GOOGLE_ICON = (
-  <img
-    src="https://upload.wikimedia.org/wikipedia/commons/5/53/Google_%22G%22_Logo.svg"
-    width={20}
-    height={20}
-    alt="Google"
-    loading="lazy"
-  />
+  <svg width={18} height={18} viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      fill="currentColor"
+      d="M12 10.2v3.9h5.5c-.24 1.26-.96 2.33-2.04 3.04l3.3 2.56c1.92-1.77 3.03-4.38 3.03-7.47 0-.72-.06-1.42-.19-2.03H12z"
+      opacity="0.9"
+    />
+    <path
+      fill="currentColor"
+      d="M6.53 14.32l-.74.57-2.63 2.05C4.8 20.19 8.14 22.4 12 22.4c2.97 0 5.46-.98 7.28-2.66l-3.3-2.56c-.98.66-2.23 1.05-3.98 1.05-3.06 0-5.65-2.07-6.57-4.85z"
+      opacity="0.7"
+    />
+    <path
+      fill="currentColor"
+      d="M3.16 7.06C2.42 8.53 2 10.21 2 12s.42 3.47 1.16 4.94l3.37-2.62a6.45 6.45 0 0 1 0-4.64L3.16 7.06z"
+      opacity="0.5"
+    />
+    <path
+      fill="currentColor"
+      d="M12 5.77c1.62 0 3.07.56 4.21 1.65l3.15-3.15C17.45 2.49 14.97 1.6 12 1.6 8.14 1.6 4.8 3.81 3.16 7.06l3.37 2.62C7.45 7.84 9.04 5.77 12 5.77z"
+      opacity="0.8"
+    />
+  </svg>
 );
 
 // ============================================================================
@@ -390,11 +405,11 @@ export const GeneralTabContent = memo(function GeneralTabContent({
       <div className="setting-section hiphop-box section-row">
         <div className="section-text-max">
           <div className="label-with-tag">
-            <span className="section-label bold gold-text">⚡ 808 TURBO PURGE & LOW-LATENCY (ECO MODE)</span>
-            <span className="hiphop-pill amber font-mono">RECOMMENDED</span>
+            <span className="section-label bold gold-text">⚡ ECO MODE (TẠM NGƯNG WEBVIEW ẨN)</span>
+            <span className="hiphop-pill amber font-mono">TIẾT KIỆM TÀI NGUYÊN</span>
           </div>
           <p className="section-hint leading">
-            Tự động đình chỉ tiến trình âm thanh và GPU của các cửa sổ nền khi bị che khuất. Giữ CPU máy tính luôn mát và giải phóng 100% RAM đồ họa.
+            Gọi WebView2 TrySuspend cho các cửa sổ ngoài khung nhìn/bị che và giảm hiệu ứng mờ/bóng GPU trên vỏ ứng dụng. Không tự đóng tab đang mở, không xóa cookie hay đăng xuất phiên làm việc.
           </p>
         </div>
 
@@ -647,69 +662,121 @@ export const MusicTabContent = memo(function MusicTabContent({
 });
 
 // ----------------------------------------------------------------------------
-// TAB 5: ACCOUNT TAB CONTENT (MEMOIZED) - MONOCHROME PROFILE & CLOUD SYNC
+// TAB 5: LOCAL PROFILE & JSON STORAGE STATUS (HONEST OFFLINE WORKSPACE - P1-08)
 // ----------------------------------------------------------------------------
 interface AccountTabContentProps {
   currentUser: string;
   onLogin: (account: string) => void;
   isBackendConnected: boolean;
+  saveStatus?: 'saved' | 'dirty' | 'saving' | 'error' | 'corrupt';
+  saveError?: string | null;
 }
 
 export const AccountTabContent = memo(function AccountTabContent({
   currentUser,
   onLogin,
   isBackendConnected,
+  saveStatus = 'saved',
+  saveError = null,
 }: AccountTabContentProps) {
-  const isDefaultUser = currentUser === 'default';
+  const [profileInput, setProfileInput] = useState('');
+
+  const statusText =
+    saveStatus === 'saved'
+      ? 'ĐÃ LƯU CỤC BỘ'
+      : saveStatus === 'saving'
+      ? 'ĐANG LƯU...'
+      : saveStatus === 'dirty'
+      ? 'CHƯA LƯU (ĐANG CHỜ GHI)'
+      : saveStatus === 'corrupt'
+      ? 'CẢNH BÁO: TỆP HỒ SƠ HỎNG (TẠM DỪNG GHI ĐÈ)'
+      : 'LỖI LƯU TRỮ';
+
+  const handleSwitchCustomProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = profileInput.trim();
+    if (!cleaned) return;
+    onLogin(cleaned);
+    setProfileInput('');
+  };
 
   return (
     <div className="tab-pane-container account-center-pane">
       <div className="account-card hyper-card hiphop-account-card">
-        <h4 className="account-title font-mono">CLOUD SYNC & TÀI KHOẢN</h4>
+        <h4 className="account-title font-mono">HỒ SƠ CỤC BỘ & LƯU TRỮ JSON</h4>
         <p className="account-desc">
-          Đăng nhập để đồng bộ toàn bộ layout cửa sổ, không gian làm việc và dữ liệu vào tài khoản của bạn.
+          Mỗi hồ sơ lưu riêng layout cửa sổ, Bong bóng, hình nền và phím tắt bằng tệp JSON cục bộ trên máy. Phiên đăng nhập trong các trang web bên ngoài được quản lý riêng bởi trình duyệt WebView2.
         </p>
 
-        {!isDefaultUser ? (
-          <div className="user-profile-box hiphop-profile">
-            <div className="avatar-gold-ring">
-              <img
-                src={`https://ui-avatars.com/api/?name=${currentUser}&background=18181b&color=fff&size=128&bold=true`}
-                alt="Avatar"
-                className="user-avatar"
-              />
-            </div>
-            <h5 className="user-name font-mono">{currentUser}</h5>
-            <p className="user-status-text font-mono">✓ ĐÃ KẾT NỐI & ĐỒNG BỘ DỮ LIỆU</p>
+        <div className="user-profile-box hiphop-profile">
+          <h5 className="user-name font-mono">Hồ sơ hiện tại: {currentUser}</h5>
+          <p className="user-status-text font-mono">
+            {isBackendConnected ? 'LƯU TRỮ JSON CỤC BỘ (RUST ATOMIC)' : 'CHẾ ĐỘ TRÌNH DUYỆT (LOCALSTORAGE)'} · {statusText}
+          </p>
+          {saveError && (
+            <p className="login-note font-mono" style={{ color: '#fca5a5' }}>
+              {saveError}
+            </p>
+          )}
+
+          <form
+            onSubmit={handleSwitchCustomProfile}
+            style={{ display: 'flex', gap: 8, width: '100%', maxWidth: 340, marginTop: 10 }}
+          >
+            <input
+              type="text"
+              className="dock-input"
+              style={{
+                border: '1px solid rgba(255,255,255,0.2)',
+                borderRadius: 6,
+                height: 32,
+                padding: '0 10px',
+              }}
+              value={profileInput}
+              onChange={(e) => setProfileInput(e.target.value)}
+              placeholder="Tên hồ sơ mới (VD: trader_btc)..."
+              aria-label="Tên hồ sơ cục bộ"
+            />
+            <button type="submit" className="window-inline-btn primary">
+              Chuyển hồ sơ
+            </button>
+          </form>
+
+          {currentUser !== 'default' && (
             <button
               type="button"
               className="btn-danger hiphop-logout-btn font-mono"
+              style={{ marginTop: 10 }}
               onClick={() => onLogin('default')}
             >
-              ĐĂNG XUẤT (LOGOUT)
+              QUAY VỀ HỒ SƠ MẶC ĐỊNH (DEFAULT)
             </button>
-          </div>
-        ) : (
-          <div className="user-login-box">
-            <button
-              type="button"
-              className="google-login-btn hiphop-login-btn"
-              onClick={() => onLogin('google_user')}
-            >
-              {GOOGLE_ICON}
-              <span className="font-mono font-bold">ĐĂNG NHẬP GOOGLE ACCOUNT</span>
-            </button>
+          )}
+        </div>
 
-            <p className="login-note font-mono">(Tự động đồng bộ cấu hình & lưu trữ không gian)</p>
+        <div className="user-login-box" style={{ marginTop: 14, opacity: 0.65 }}>
+          <button
+            type="button"
+            className="google-login-btn hiphop-login-btn"
+            disabled
+            title="Đăng nhập Google & đồng bộ đám mây chưa được triển khai trong phiên bản offline này"
+            style={{ cursor: 'not-allowed', opacity: 0.55 }}
+          >
+            {GOOGLE_ICON}
+            <span className="font-mono font-bold">GOOGLE CLOUD SYNC (SẮP RA MẮT)</span>
+          </button>
 
-            <div className="backend-status-badge hiphop-status-pill">
-              <span className={`status-dot small ${isBackendConnected ? 'online' : 'offline'}`} />
-              <span className="status-label font-mono">
-                ENGINE: {isBackendConnected ? 'SQLITE DISK READY' : 'OFFLINE MODE'}
-              </span>
-            </div>
+          <p className="login-note font-mono">
+            Phiên bản hiện tại hoạt động hoàn toàn ngoại tuyến (JSON cục bộ), không gửi dữ liệu lên máy chủ ngoài.
+          </p>
+
+          <div className="backend-status-badge hiphop-status-pill">
+            <span className={`status-dot small ${isBackendConnected ? 'online' : 'offline'}`} />
+            <span className="status-label font-mono">
+              STORAGE: {isBackendConnected ? 'LOCAL JSON ATOMIC READY' : 'BROWSER LOCALSTORAGE'}
+            </span>
           </div>
-        )}
+        </div>
       </div>
     </div>
   );
@@ -726,6 +793,8 @@ export interface SettingsModalProps {
   setActiveTab: (tab: string) => void;
   currentUser: string;
   onLogin: (account: string) => void;
+  saveStatus?: 'saved' | 'dirty' | 'saving' | 'error' | 'corrupt';
+  saveError?: string | null;
   bgUrl: string;
   setBgUrl: (url: string) => void;
   bgDim: number;
@@ -762,6 +831,8 @@ export function SettingsModal({
   setActiveTab,
   currentUser,
   onLogin,
+  saveStatus,
+  saveError,
   bgUrl,
   setBgUrl,
   bgDim,
@@ -905,6 +976,8 @@ export function SettingsModal({
                 currentUser={currentUser}
                 onLogin={onLogin}
                 isBackendConnected={isBackendConnected}
+                saveStatus={saveStatus}
+                saveError={saveError}
               />
             )}
           </div>

@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for HTUNG main window and child webviews","local":true,"windows":["main"],"permissions":["core:default","opener:default"]}}
+{"default":{"identifier":"default","description":"Strictly scoped capability for the trusted local main shell webview only (child webviews receive no IPC permissions)","local":true,"webviews":["main"],"permissions":["core:default","core:window:allow-close","core:window:allow-destroy","opener:default"]}}

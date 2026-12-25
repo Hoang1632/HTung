@@ -19,6 +19,9 @@ export interface WorkspaceWindow {
 }
 
 export interface WorkspaceData {
+  schemaVersion?: number;
+  revision?: number;
+  updatedAt?: number;
   windows: WorkspaceWindow[];
   zoom: number;
   pan: { x: number; y: number };
@@ -50,11 +53,23 @@ export interface CalendarEvent {
   impact: string;
   forecast: string;
   previous: string;
+  allDay?: boolean;
+}
+
+export interface ForexCalendarResponse {
+  events: CalendarEvent[];
+  fetchedAt: number | null;
+  cachedAt: number | null;
+  stale: boolean;
+  source: string;
+  droppedCount?: number;
+  error?: string;
 }
 
 export interface CleanMemoryResult {
   success: boolean;
   freedWebviews: number;
+  note?: string;
   error?: string;
 }
 
@@ -68,6 +83,7 @@ export interface WebviewSpawnArgs {
   width: number;
   height: number;
   zoomFactor?: number;
+  zOrder?: number;
 }
 
 export interface WebviewSetBoundsArgs {
@@ -78,6 +94,9 @@ export interface WebviewSetBoundsArgs {
   height: number;
   visible: boolean;
   zoomFactor?: number;
+  zOrder?: number;
+  suspendWhenHidden?: boolean;
+  generation?: number;
 }
 
 export interface WebviewUnfreezeArgs {
@@ -88,6 +107,7 @@ export interface WebviewUnfreezeArgs {
   height: number;
   zoomFactor?: number;
   fallbackUrl?: string;
+  zOrder?: number;
 }
 
 export interface WebviewNavigatedPayload {
@@ -95,11 +115,13 @@ export interface WebviewNavigatedPayload {
   url: string;
   canGoBack?: boolean;
   canGoForward?: boolean;
+  generation?: number;
 }
 
 export interface WebviewLoadingPayload {
   id: string;
   isLoading: boolean;
+  generation?: number;
 }
 
 // ============================================================================
@@ -115,9 +137,20 @@ export function isTauriRuntime(): boolean {
 // 1. Storage & Persistence Commands
 // ============================================================================
 
-export async function loadWorkspace(accountId: string): Promise<WorkspaceData | null> {
-  if (!isTauriRuntime()) return null;
-  return invoke<WorkspaceData | null>('load_workspace', { accountId });
+export type LoadWorkspaceResult =
+  | {
+      status: 'valid';
+      data: WorkspaceData;
+      recoveredFromBackup: boolean;
+      warning?: string;
+    }
+  | { status: 'missing' }
+  | { status: 'corrupt'; error: string }
+  | { status: 'ioError'; error: string };
+
+export async function loadWorkspace(accountId: string): Promise<LoadWorkspaceResult> {
+  if (!isTauriRuntime()) return { status: 'missing' };
+  return invoke<LoadWorkspaceResult>('load_workspace', { accountId });
 }
 
 export async function saveWorkspace(
@@ -132,9 +165,14 @@ export async function saveWorkspace(
 // 2. Forex Calendar Command
 // ============================================================================
 
-export async function fetchForexCalendar(): Promise<CalendarEvent[] | { error: string }> {
+export async function fetchForexCalendar(
+  forceRefresh = false
+): Promise<ForexCalendarResponse | CalendarEvent[] | { error: string }> {
   if (isTauriRuntime()) {
-    return invoke<CalendarEvent[] | { error: string }>('fetch_forex_calendar');
+    return invoke<ForexCalendarResponse | CalendarEvent[] | { error: string }>(
+      'fetch_forex_calendar',
+      { forceRefresh }
+    );
   }
   // Browser fallback when running Vite dev outside Tauri
   const res = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json');
@@ -172,9 +210,9 @@ export async function openExternal(targetUrl: string): Promise<{ ok: boolean }> 
 
 export async function webviewSpawn(
   args: WebviewSpawnArgs
-): Promise<{ ok: boolean; id: string }> {
+): Promise<{ ok: boolean; id: string; generation?: number }> {
   if (!isTauriRuntime()) return { ok: false, id: args.id };
-  return invoke<{ ok: boolean; id: string }>('webview_spawn', { ...args });
+  return invoke<{ ok: boolean; id: string; generation?: number }>('webview_spawn', { ...args });
 }
 
 export async function webviewSetBounds(
@@ -186,37 +224,43 @@ export async function webviewSetBounds(
 
 export async function webviewNavigate(
   id: string,
-  url: string
+  url: string,
+  generation?: number
 ): Promise<{ ok: boolean }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean }>('webview_navigate', { id, url });
+  return invoke<{ ok: boolean }>('webview_navigate', { id, url, generation });
 }
 
 export async function webviewAction(
   id: string,
-  action: WebviewActionType
+  action: WebviewActionType,
+  generation?: number
 ): Promise<{ ok: boolean }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean }>('webview_action', { id, action });
+  return invoke<{ ok: boolean }>('webview_action', { id, action, generation });
 }
 
 export async function webviewFreeze(
-  id: string
+  id: string,
+  generation?: number
 ): Promise<{ ok: boolean; lastUrl?: string }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean; lastUrl?: string }>('webview_freeze', { id });
+  return invoke<{ ok: boolean; lastUrl?: string }>('webview_freeze', { id, generation });
 }
 
 export async function webviewUnfreeze(
   args: WebviewUnfreezeArgs
-): Promise<{ ok: boolean; url?: string }> {
+): Promise<{ ok: boolean; url?: string; generation?: number }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean; url?: string }>('webview_unfreeze', { ...args });
+  return invoke<{ ok: boolean; url?: string; generation?: number }>('webview_unfreeze', { ...args });
 }
 
-export async function webviewClose(id: string): Promise<{ ok: boolean }> {
+export async function webviewClose(
+  id: string,
+  generation?: number
+): Promise<{ ok: boolean }> {
   if (!isTauriRuntime()) return { ok: false };
-  return invoke<{ ok: boolean }>('webview_close', { id });
+  return invoke<{ ok: boolean }>('webview_close', { id, generation });
 }
 
 // ============================================================================

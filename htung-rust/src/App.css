@@ -2572,32 +2572,374 @@ html, body, #root {
   margin-top: 2px;
 }
 
-/* CỬA SỔ SẴN SÀNG VỨT RA NGOÀI (EJECT READY) */
+/* CỬA SỔ SẴN SÀNG VỨT RA NGOÀI (EJECT READY)
+   [P0-03] TUYỆT ĐỐI KHÔNG ĐẶT animation transform TRÊN .workspace-window-rnd (vì Rnd dùng inline transform: translate(x,y))!
+   Chỉ dùng outline/box-shadow trên lớp con .window-box để không bao giờ làm nhảy tọa độ cửa sổ. */
 .workspace-window-rnd.window-eject-ready {
-  outline: 2.5px solid #f59e0b !important;
-  outline-offset: -2.5px;
-  box-shadow: 0 0 35px rgba(245, 158, 11, 0.65), 0 20px 45px rgba(0, 0, 0, 0.85) !important;
-  animation: ejectShake 0.45s infinite alternate ease-in-out;
   z-index: 99995 !important;
 }
 
-@keyframes ejectShake {
-  0% { transform: scale(1.01) rotate(-0.4deg); }
-  100% { transform: scale(1.01) rotate(0.4deg); }
+.workspace-window-rnd.window-eject-ready > .window-box {
+  outline: 2.5px solid #f59e0b !important;
+  outline-offset: -2.5px;
+  box-shadow: 0 0 32px rgba(245, 158, 11, 0.7), 0 18px 40px rgba(0, 0, 0, 0.85) !important;
+  animation: ejectGlowPulse 0.55s infinite alternate ease-in-out;
+}
+
+@keyframes ejectGlowPulse {
+  0% { box-shadow: 0 0 18px rgba(245, 158, 11, 0.5), 0 16px 36px rgba(0, 0, 0, 0.8); }
+  100% { box-shadow: 0 0 38px rgba(245, 158, 11, 0.9), 0 18px 42px rgba(0, 0, 0, 0.85); }
 }
 
 /* CỬA SỔ SẴN SÀNG QUĂNG VÀO (INJECT READY) */
 .workspace-window-rnd.window-inject-ready {
-  outline: 2.5px solid #a855f7 !important;
-  outline-offset: -2.5px;
-  box-shadow: 0 0 40px rgba(168, 85, 247, 0.75), 0 20px 45px rgba(0, 0, 0, 0.85) !important;
-  animation: injectPulse 0.8s infinite alternate ease-in-out;
   z-index: 99995 !important;
 }
 
-@keyframes injectPulse {
-  0% { transform: scale(1.015) translateY(-2px); }
-  100% { transform: scale(1.015) translateY(2px); }
+.workspace-window-rnd.window-inject-ready > .window-box {
+  outline: 2.5px solid #a855f7 !important;
+  outline-offset: -2.5px;
+  box-shadow: 0 0 36px rgba(168, 85, 247, 0.75), 0 18px 40px rgba(0, 0, 0, 0.85) !important;
+  animation: injectGlowPulse 0.7s infinite alternate ease-in-out;
+}
+
+@keyframes injectGlowPulse {
+  0% { box-shadow: 0 0 20px rgba(168, 85, 247, 0.45), 0 16px 36px rgba(0, 0, 0, 0.8); }
+  100% { box-shadow: 0 0 42px rgba(168, 85, 247, 0.9), 0 18px 42px rgba(0, 0, 0, 0.85); }
+}
+
+/* ========================================================
+   MENU DANH SÁCH CỬA SỔ CỐ ĐỊNH TRÊN TOP DOCK (P0-01)
+   ======================================================== */
+.dock-win-mgr-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.dock-win-mgr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.dock-win-mgr-btn:hover,
+.dock-win-mgr-btn.active {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.35);
+  color: #ffffff;
+}
+
+.window-manager-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 340px;
+  max-height: 420px;
+  display: flex;
+  flex-direction: column;
+  background: rgba(12, 14, 20, 0.97);
+  backdrop-filter: blur(24px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 10px;
+  box-shadow: 0 20px 55px rgba(0, 0, 0, 0.85);
+  z-index: 100001;
+  overflow: hidden;
+}
+
+.wm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.wm-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wm-mini-btn {
+  padding: 3px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #e2e8f0;
+  cursor: pointer;
+}
+
+.wm-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.wm-list {
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wm-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.wm-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.wm-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.wm-item-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wm-item-domain {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f1f5f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wm-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+}
+
+.wm-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-size: 9.5px;
+  text-transform: uppercase;
+}
+
+.wm-pill.active { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+.wm-pill.offscreen { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
+.wm-pill.frozen { background: rgba(56, 189, 248, 0.2); color: #38bdf8; }
+.wm-pill.error { background: rgba(239, 68, 68, 0.25); color: #f87171; }
+.wm-pill.grouped { background: rgba(255, 255, 255, 0.1); color: #cbd5e1; }
+
+.wm-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wm-act-btn {
+  padding: 3px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wm-act-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+.wm-act-btn.danger:hover {
+  background: rgba(239, 68, 68, 0.35);
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #fecaca;
+}
+
+/* ========================================================
+   ERROR CARD, INLINE BUTTONS & DOCK TOAST (P1-11)
+   ======================================================== */
+.window-error-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  background: rgba(14, 16, 24, 0.96);
+  color: #f1f5f9;
+  text-align: center;
+}
+
+.window-error-icon {
+  font-size: 28px;
+}
+
+.window-error-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.window-error-msg {
+  font-size: 11.5px;
+  color: #fca5a5;
+  max-width: 340px;
+  word-break: break-word;
+}
+
+.window-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.window-inline-btn {
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.window-inline-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.window-inline-btn.primary {
+  background: #ffffff;
+  color: #000000;
+  border-color: #ffffff;
+}
+
+.window-inline-btn.danger {
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+
+.browser-iframe-hint {
+  position: absolute;
+  bottom: 6px;
+  left: 8px;
+  right: 8px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: rgba(10, 12, 18, 0.82);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 10.5px;
+  pointer-events: none;
+  text-align: center;
+}
+
+.dock-toast-banner {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100005;
+  padding: 7px 14px;
+  border-radius: 8px;
+  background: rgba(22, 14, 18, 0.96);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fecaca;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.7);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dock-toast-banner.info {
+  background: rgba(12, 16, 24, 0.96);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+}
+
+/* ECO MODE: Reduce heavy GPU blur/shadows when ecoMode is enabled (P1-09) */
+.viewport.eco-mode .window-box,
+.viewport.eco-mode .dock-bar,
+.viewport.eco-mode .left-sidebar-dock,
+.viewport.eco-mode .bubble-group-wrapper {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55) !important;
+}
+
+/* Semantic button reset for macOS traffic-light dots (P2-12) */
+button.mac-dot {
+  border: none;
+  padding: 0;
+  outline: none;
+}
+
+button.mac-dot:focus-visible,
+button.scale-toggle-btn:focus-visible,
+.dock-win-mgr-btn:focus-visible,
+.wm-act-btn:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+/* Dock responsive overflow & accessible sizing (P2-12) */
+.dock-bar {
+  min-width: 0 !important;
+  max-width: 94vw;
+  height: 36px !important;
+}
+
+.dock-input {
+  min-width: 90px;
+  font-size: 12px !important;
+}
+
+.control-btn,
+.app-icon-btn,
+.dock-action-btn {
+  width: 26px !important;
+  height: 26px !important;
+}
+
+.sidebar-btn {
+  width: 30px !important;
+  height: 30px !important;
 }
 
 /* BADGE THÔNG BÁO TRÊN ĐẦU CỬA SỔ */

@@ -6,13 +6,31 @@ import bgBlackholeImg from './assets/bg-blackhole.jpg';
 import { WorkspaceWindowView, type WorkspaceWindow } from './components/window/WorkspaceWindowView';
 import { MusicPlayer } from './components/music/MusicPlayer';
 import { SettingsModal } from './components/settings/SettingsModal';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCanvasEngine } from './core/canvas/useCanvasEngine';
+import {
+  WORKSPACE_SCHEMA_VERSION,
+  createFreshProfileDefaults,
+  pickNewestValidWorkspace,
+  type VersionedWorkspaceData,
+} from './core/storage/workspaceSchema';
+import {
+  computeFitViewport,
+  computeFocusWindowViewport,
+  createStableWindowId,
+  DEFAULT_SAFE_INSETS,
+  isWindowOffscreen,
+  normalizeAndValidateUrl,
+  placeNewWindow,
+  rectsOverlap,
+  separateExactOverlappingWindows,
+} from './core/window/windowPlacement';
 import {
   cleanMemory,
   isTauriRuntime,
   loadWorkspace,
   saveWorkspace,
-  type WorkspaceData,
+  webviewClose,
 } from './core/bridge/tauriBridge';
 
 const INITIAL_WINDOWS: WorkspaceWindow[] = [
@@ -29,6 +47,35 @@ function App() {
   const [windows, setWindows] = useState<WorkspaceWindow[]>(INITIAL_WINDOWS);
   const [isDragging, setIsDragging] = useState(false);
   const [isWorkspaceFocused, setIsWorkspaceFocused] = useState(true);
+  const [selectedTool, setSelectedTool] = useState<'select' | 'pan'>('select');
+  const [isWindowManagerOpen, setIsWindowManagerOpen] = useState(false);
+  const [dockToast, setDockToast] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
+  const [windowStatuses, setWindowStatuses] = useState<Record<string, { status: string; error?: string }>>({});
+  const [closeTombstones, setCloseTombstones] = useState<
+    Array<{ id: string; generation?: number; url: string; error: string }>
+  >([]);
+  const nativeGensRef = useRef<Record<string, number>>({});
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving' | 'error' | 'corrupt'>('saved');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const revisionRef = useRef<number>(0);
+  const corruptGuardRef = useRef<boolean>(false);
+  const saveQueuesRef = useRef<Record<string, Promise<void>>>({});
+  const latestDispatchedRevRef = useRef<Record<string, number>>({});
+  const activeProfileRef = useRef<string>('default');
+  const latestPayloadRef = useRef<VersionedWorkspaceData | null>(null);
+  const loadedProfileRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((text: string, kind: 'error' | 'info' = 'error') => {
+    setDockToast({ text, kind });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setDockToast(null);
+      toastTimerRef.current = null;
+    }, 3600);
+  }, []);
 
   // Nhạc & Audio State
   const [playlist, setPlaylist] = useState<File[]>([]);
@@ -80,7 +127,7 @@ function App() {
     });
   };
 
-  // Chuột kéo di chuyển không gian ảo
+  // Chuột kéo di chuyển không gian ảo (tách biệt selectedTool khỏi isPointerPanning - P2-12)
   const handlePanStart = (e: React.MouseEvent) => {
     if (e.button === 1) {
       setIsPanning(true);
@@ -88,12 +135,15 @@ function App() {
       return;
     }
 
+    if (e.button !== 0) return;
+
     const target = e.target as HTMLElement;
-    if (
+    const isCanvasBackground =
       target.classList.contains('viewport') ||
       target.classList.contains('workspace-pan-container') ||
-      target.classList.contains('workspace-zoom-container')
-    ) {
+      target.classList.contains('workspace-zoom-container');
+
+    if (isCanvasBackground || selectedTool === 'pan') {
       setIsPanning(true);
       setIsWorkspaceFocused(true);
     }
@@ -106,96 +156,168 @@ function App() {
       }
     };
 
-    const handleGlobalMouseUp = () => {
+    const handleStopPan = () => {
       setIsPanning(false);
     };
 
     if (isPanning) {
       window.addEventListener('mousemove', handleGlobalMouseMove);
-      window.addEventListener('mouseup', handleGlobalMouseUp);
+      window.addEventListener('mouseup', handleStopPan);
+      window.addEventListener('pointercancel', handleStopPan);
+      window.addEventListener('blur', handleStopPan);
     }
 
     return () => {
       window.removeEventListener('mousemove', handleGlobalMouseMove);
-      window.removeEventListener('mouseup', handleGlobalMouseUp);
+      window.removeEventListener('mouseup', handleStopPan);
+      window.removeEventListener('pointercancel', handleStopPan);
+      window.removeEventListener('blur', handleStopPan);
     };
   }, [isPanning, panBy, setIsPanning]);
 
-  // Thêm cửa sổ web mới
-  const addWindow = (url: string) => {
-    let finalUrl = url;
-    if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('app://')) {
-      finalUrl = 'https://' + url;
+  const focusWindowInView = useCallback(
+    (winId: string) => {
+      const target = windows.find((w) => w.id === winId);
+      if (!target) return;
+      bringToFront(winId);
+      const next = computeFocusWindowViewport(
+        target,
+        { width: window.innerWidth, height: window.innerHeight },
+        zoom,
+        DEFAULT_SAFE_INSETS
+      );
+      setZoom(next.zoom);
+      setPan(next.pan);
+      setIsWindowManagerOpen(false);
+    },
+    [windows, zoom, setZoom, setPan]
+  );
+
+  // [R2-2.1] Chỉ zoom canvas khi wheel thực sự ở vùng nền workspace (KHÔNG zoom khi cuộn popover/modal/dock/danh sách cuộn)
+  const handleCanvasWheel = useCallback(
+    (e: React.WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        if (
+          target.closest(
+            '[role="dialog"], .window-manager-popover, .settings-overlay, .dock-wrapper, .left-sidebar-dock, .music-card-widget, .ff-app, .dock-toast-banner'
+          )
+        ) {
+          return;
+        }
+        // Bảo vệ mọi vùng có thanh cuộn dọc hợp lệ để không làm giật zoom nền
+        let node: HTMLElement | null = target;
+        while (node && !node.classList.contains('viewport')) {
+          const style = window.getComputedStyle(node);
+          const overflowY = style.overflowY;
+          if (
+            (overflowY === 'auto' || overflowY === 'scroll') &&
+            node.scrollHeight > node.clientHeight + 2
+          ) {
+            return;
+          }
+          node = node.parentElement;
+        }
+      }
+      handleWheel(e);
+    },
+    [handleWheel]
+  );
+
+  // Fit Home thông minh theo vùng khả dụng mà KHÔNG ghi đè tọa độ world (P0-02, R2-2.2)
+  const fitViewportToWindows = useCallback(
+    (targetList: WorkspaceWindow[], hasBubbleHeader = true) => {
+      const next = computeFitViewport({
+        targetWindows: targetList,
+        screenSize: { width: window.innerWidth, height: window.innerHeight },
+        safeInsets: DEFAULT_SAFE_INSETS,
+        bubbleHeaderAllowance: hasBubbleHeader ? 42 : 12,
+      });
+      resetView({ zoom: next.zoom, pan: next.pan });
+      if (!next.fitComplete && next.offscreenCount > 0) {
+        showToast(
+          `Các cửa sổ trải quá rộng để hiển thị cùng lúc — đã Focus vào 1 cửa sổ. Mở "Cửa sổ (${windows.length})" để Focus/Đóng ${next.offscreenCount} ô còn lại.`,
+          'info'
+        );
+      }
+    },
+    [resetView, showToast, windows.length]
+  );
+
+  const [bubbleGroup, setBubbleGroup] = useState<{
+    isActive: boolean;
+    layout: 'square' | 'studio' | '3x2' | '2x3';
+    windowIds: string[];
+  }>({
+    isActive: true,
+    layout: '3x2',
+    windowIds: ['1', '2', '3', '4', '5', '6'],
+  });
+
+  const handleHomeFit = useCallback(() => {
+    const groupMembers = bubbleGroup.isActive
+      ? windows.filter((w) => bubbleGroup.windowIds.includes(w.id))
+      : [];
+    if (groupMembers.length > 0 && groupMembers.length === windows.length) {
+      fitViewportToWindows(groupMembers, true);
+    } else {
+      fitViewportToWindows(windows, bubbleGroup.isActive && groupMembers.length > 0);
+    }
+    setIsWindowManagerOpen(false);
+  }, [bubbleGroup.isActive, bubbleGroup.windowIds, windows, fitViewportToWindows]);
+
+  // Thêm cửa sổ web mới (P0-01: validate URL thống nhất, UUID ổn định, đặt thông minh xét MỌI cửa sổ)
+  const addWindow = (rawUrl: string) => {
+    const validated = normalizeAndValidateUrl(rawUrl);
+    if (!validated.ok) {
+      showToast(validated.error, 'error');
+      return;
     }
 
+    const finalUrl = validated.url;
     const isForex = finalUrl === 'app://forex-calendar';
 
-    // Nếu đã mở cửa sổ Lịch Kinh Tế, đưa lên trên cùng và điều chỉnh kích thước chuẩn nếu đang quá nhỏ
+    // Nếu đã mở cửa sổ Lịch Kinh Tế, đưa lên trên cùng, chỉnh kích thước tối thiểu VÀ focus vào màn hình
     if (isForex) {
       const existing = windows.find((w) => w.url === 'app://forex-calendar');
       if (existing) {
+        const nextW = existing.width < 800 ? 880 : existing.width;
+        const nextH = existing.height < 550 ? 620 : existing.height;
         bringToFront(existing.id);
-        if (existing.width < 800 || existing.height < 550) {
+        if (nextW !== existing.width || nextH !== existing.height) {
           setWindows((prev) =>
-            prev.map((w) =>
-              w.id === existing.id
-                ? { ...w, width: 880, height: 620 }
-                : w
-            )
+            prev.map((w) => (w.id === existing.id ? { ...w, width: nextW, height: nextH } : w))
           );
         }
+        const focusVp = computeFocusWindowViewport(
+          { ...existing, width: nextW, height: nextH },
+          { width: window.innerWidth, height: window.innerHeight },
+          zoom,
+          DEFAULT_SAFE_INSETS
+        );
+        setZoom(focusVp.zoom);
+        setPan(focusVp.pan);
         return;
       }
     }
 
-    const defaultWidth = isForex ? 880 : 500;
+    const defaultWidth = isForex ? 880 : 520;
     const defaultHeight = isForex ? 620 : 400;
 
-    let newX = Math.round((window.innerWidth / 2 - pan.x) / zoom - defaultWidth / 2);
-    let newY = Math.round((window.innerHeight / 2 - pan.y) / zoom - defaultHeight / 2);
-
-    // Nếu Bong bóng đang hoạt động và có thành viên:
-    // Đặt cửa sổ mới độc lập (như Google Chrome) ở vị trí thoáng, không đè lấp bong bóng
-    if (bubbleGroup.isActive && bubbleGroup.windowIds.length > 0) {
-      const activeMembers = windows.filter((w) => bubbleGroup.windowIds.includes(w.id));
-      if (activeMembers.length > 0) {
-        const maxX = Math.max(...activeMembers.map((w) => w.x + w.width));
-        const minY = Math.min(...activeMembers.map((w) => w.y));
-        const viewportRightWorld = (window.innerWidth - pan.x) / zoom;
-        const candX = Math.round(maxX + 32);
-        if (candX + defaultWidth <= viewportRightWorld + 100) {
-          newX = candX;
-          newY = Math.round(minY);
-        } else {
-          // Xếp xuống bên dưới cụm bong bóng với khoảng đệm an toàn, không đè lấp cửa sổ cũ
-          const maxY = Math.max(...activeMembers.map((w) => w.y + w.height));
-          const minX = Math.min(...activeMembers.map((w) => w.x));
-          newX = Math.round(minX);
-          newY = Math.round(maxY + 32);
-        }
-      }
-    } else if (windows.length > 0) {
-      // Nếu không có bong bóng nhưng đã có cửa sổ: đặt bên cạnh hoặc bên dưới, bảo toàn 100% vị trí các cửa sổ cũ
-      const maxX = Math.max(...windows.map((w) => w.x + w.width));
-      const minY = Math.min(...windows.map((w) => w.y));
-      const viewportRightWorld = (window.innerWidth - pan.x) / zoom;
-      const candX = Math.round(maxX + 32);
-      if (candX + defaultWidth <= viewportRightWorld + 100) {
-        newX = candX;
-        newY = Math.round(minY);
-      } else {
-        const maxY = Math.max(...windows.map((w) => w.y + w.height));
-        const minX = Math.min(...windows.map((w) => w.x));
-        newX = Math.round(minX);
-        newY = Math.round(maxY + 32);
-      }
-    }
+    const placed = placeNewWindow({
+      existingWindows: windows,
+      defaultWidth,
+      defaultHeight,
+      viewport: { pan, zoom },
+      screenSize: { width: window.innerWidth, height: window.innerHeight },
+      safeInsets: DEFAULT_SAFE_INSETS,
+    });
 
     const newWindow: WorkspaceWindow = {
-      id: Date.now().toString(),
+      id: createStableWindowId(),
       url: finalUrl,
-      x: newX,
-      y: newY,
+      x: placed.x,
+      y: placed.y,
       width: defaultWidth,
       height: defaultHeight,
       zIndex: Math.max(...windows.map((w) => w.zIndex), 0) + 1,
@@ -210,18 +332,62 @@ function App() {
     );
   };
 
-  // Trạng thái Cụm Bong Bóng Nổi (Window Bubble Container - Option A)
-  const [bubbleGroup, setBubbleGroup] = useState<{
-    isActive: boolean;
-    layout: 'square' | 'studio' | '3x2' | '2x3';
-    windowIds: string[];
-  }>({
-    isActive: true,
-    layout: '3x2',
-    windowIds: ['1', '2', '3', '4', '5', '6'],
-  });
+  // [R2-4] Supervised native close: xác nhận native handle biến mất trước khi xóa khỏi UI;
+  // nếu OS close lỗi sau retry, giữ tombstone phục hồi trong menu Quản lý cửa sổ để không bao giờ để lại handle mồ côi.
+  const closeWindow = async (id: string) => {
+    const targetWin = windows.find((w) => w.id === id);
+    const activeGen = nativeGensRef.current[id];
 
-  const closeWindow = (id: string) => {
+    if (
+      isTauriRuntime() &&
+      targetWin &&
+      targetWin.url !== 'app://forex-calendar' &&
+      !targetWin.isFrozen &&
+      activeGen !== undefined
+    ) {
+      let closeErr: string | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await webviewClose(id, activeGen);
+          closeErr = null;
+          break;
+        } catch (err) {
+          closeErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (closeErr) {
+        setCloseTombstones((prev) => {
+          const filtered = prev.filter((t) => !(t.id === id && t.generation === activeGen));
+          return [...filtered, { id, generation: activeGen, url: targetWin.url, error: closeErr! }];
+        });
+        showToast(
+          `Đóng WebView2 thất bại (${closeErr}). Đã giữ mục khôi phục trong menu "Cửa sổ" để thử đóng lại.`,
+          'error'
+        );
+        return;
+      }
+      delete nativeGensRef.current[id];
+    }
+
+    // [P0-03] Dọn sạch mọi trạng thái hold/ready/drag/swap liên quan cửa sổ vừa đóng
+    if (holdingWinId === id) cancelHoldTimer();
+    if (ejectReadyWinId === id) setEjectReadyWinId(null);
+    if (injectReadyWinId === id) setInjectReadyWinId(null);
+    if (draggingWinId === id) {
+      setDraggingWinId(null);
+      setIsDragging(false);
+    }
+    if (swapTargetId === id) {
+      setSwapTargetId(null);
+      swapTargetIdRef.current = null;
+    }
+    setWindowStatuses((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setCloseTombstones((prev) => prev.filter((t) => t.id !== id));
     setWindows((prev) => prev.filter((w) => w.id !== id));
     setBubbleGroup((prev) => {
       const next = prev.windowIds.filter((wId) => wId !== id);
@@ -231,6 +397,31 @@ function App() {
         isActive: next.length > 0 ? prev.isActive : false,
       };
     });
+  };
+
+  const retryCloseTombstone = async (tomb: {
+    id: string;
+    generation?: number;
+    url: string;
+    error: string;
+  }) => {
+    try {
+      await webviewClose(tomb.id, tomb.generation);
+      delete nativeGensRef.current[tomb.id];
+      setCloseTombstones((prev) =>
+        prev.filter((t) => !(t.id === tomb.id && t.generation === tomb.generation))
+      );
+      setWindows((prev) => prev.filter((w) => w.id !== tomb.id));
+      showToast('Đã đóng sạch WebView2 lỗi trước đó.', 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCloseTombstones((prev) =>
+        prev.map((t) =>
+          t.id === tomb.id && t.generation === tomb.generation ? { ...t, error: msg } : t
+        )
+      );
+      showToast(`Thử đóng lại vẫn lỗi: ${msg}`, 'error');
+    }
   };
 
   // Gom các cửa sổ vào cụm Bong bóng nổi và tự chia lưới cân đối (Mặc định: Vuông 1:1 với 2 Cửa Sổ Lớn)
@@ -498,21 +689,50 @@ function App() {
       });
     }
 
-    setWindows([...updatedWindows, ...otherWindows]);
+    // [P2-12] Tôn trọng trạng thái khoá: không âm thầm dịch chuyển cửa sổ bị khoá
+    const finalUpdated = updatedWindows.map((nextWin) => {
+      const orig = targetWindows.find((w) => w.id === nextWin.id);
+      if (orig?.isLocked) {
+        return orig;
+      }
+      return nextWin;
+    });
+
+    setWindows([...finalUpdated, ...otherWindows]);
     setBubbleGroup({
       isActive: true,
       layout: chosenLayout,
       windowIds: targetWindows.map((w) => w.id),
     });
-  }, [windows, pan.x, pan.y, zoom, bubbleGroup.isActive, bubbleGroup.windowIds]);
 
-  // Tách rời các cửa sổ khỏi bong bóng
+    // [P0-02] Nếu cụm bong bóng sau khi đổi bố cục vượt ra ngoài vùng nhìn, tự fit viewport (không sửa tọa độ world)
+    const anyHeaderOffscreen = finalUpdated.some((w) =>
+      isWindowOffscreen(
+        w,
+        { pan, zoom },
+        { width: window.innerWidth, height: window.innerHeight },
+        DEFAULT_SAFE_INSETS
+      )
+    );
+    if (anyHeaderOffscreen) {
+      const fitted = computeFitViewport({
+        targetWindows: finalUpdated,
+        screenSize: { width: window.innerWidth, height: window.innerHeight },
+        safeInsets: DEFAULT_SAFE_INSETS,
+        bubbleHeaderAllowance: 42,
+      });
+      setZoom(fitted.zoom);
+      setPan(fitted.pan);
+    }
+  }, [windows, pan, zoom, bubbleGroup.isActive, bubbleGroup.windowIds, setZoom, setPan]);
+
+  // Tách rời các cửa sổ khỏi bong bóng (giữ nguyên preset layout - P2-12)
   const ungroupBubble = useCallback(() => {
-    setBubbleGroup({
+    setBubbleGroup((prev) => ({
+      ...prev,
       isActive: false,
-      layout: 'square',
       windowIds: [],
-    });
+    }));
   }, []);
 
   // Lọc danh sách các cửa sổ thành viên thuộc bong bóng
@@ -577,6 +797,12 @@ function App() {
   const startHoldTimer = useCallback((winId: string, clientX: number, clientY: number) => {
     cancelHoldTimer();
 
+    // [P0-03] Không kích hoạt hold timer trên cửa sổ đang bị khoá
+    const targetWin = windows.find((w) => w.id === winId);
+    if (!targetWin || targetWin.isLocked) {
+      return;
+    }
+
     // Nếu cửa sổ này đã ở trạng thái ready -> không cần đếm lại
     if (winId === ejectReadyWinId || winId === injectReadyWinId) {
       return;
@@ -610,10 +836,10 @@ function App() {
         setEjectReadyWinId(null);
       }
     }, HOLD_DURATION_MS);
-  }, [cancelHoldTimer, ejectReadyWinId, injectReadyWinId, bubbleGroup.isActive, bubbleGroup.windowIds]);
+  }, [cancelHoldTimer, ejectReadyWinId, injectReadyWinId, bubbleGroup.isActive, bubbleGroup.windowIds, windows]);
 
   useEffect(() => {
-    const handleGlobalMouseMove = (e: MouseEvent) => {
+    const handleGlobalPointerMove = (e: PointerEvent) => {
       if (holdStartCoordsRef.current && holdTimerRef.current) {
         const dx = Math.abs(e.clientX - holdStartCoordsRef.current.x);
         const dy = Math.abs(e.clientY - holdStartCoordsRef.current.y);
@@ -622,25 +848,35 @@ function App() {
         }
       }
     };
-    const handleGlobalMouseUp = () => {
-      if (holdTimerRef.current) {
+    const handleGlobalPointerEnd = () => {
+      if (holdTimerRef.current || holdShowTimerRef.current) {
         cancelHoldTimer();
       }
+    };
+    const handleGlobalBlur = () => {
+      cancelHoldTimer();
+      setEjectReadyWinId(null);
+      setInjectReadyWinId(null);
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         cancelHoldTimer();
         setEjectReadyWinId(null);
         setInjectReadyWinId(null);
+        setIsWindowManagerOpen(false);
       }
     };
 
-    window.addEventListener('mousemove', handleGlobalMouseMove);
-    window.addEventListener('mouseup', handleGlobalMouseUp);
+    window.addEventListener('pointermove', handleGlobalPointerMove);
+    window.addEventListener('pointerup', handleGlobalPointerEnd);
+    window.addEventListener('pointercancel', handleGlobalPointerEnd);
+    window.addEventListener('blur', handleGlobalBlur);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('mousemove', handleGlobalMouseMove);
-      window.removeEventListener('mouseup', handleGlobalMouseUp);
+      window.removeEventListener('pointermove', handleGlobalPointerMove);
+      window.removeEventListener('pointerup', handleGlobalPointerEnd);
+      window.removeEventListener('pointercancel', handleGlobalPointerEnd);
+      window.removeEventListener('blur', handleGlobalBlur);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [cancelHoldTimer]);
@@ -826,6 +1062,12 @@ function App() {
     swapTargetIdRef.current = null;
 
     if (finalTargetId && finalTargetId !== draggedId) {
+      // [P2-12] Tôn trọng trạng thái khoá: không âm thầm di chuyển cửa sổ đích đang bị khoá!
+      const targetWinObj = windows.find((w) => w.id === finalTargetId);
+      if (targetWinObj?.isLocked) {
+        showToast('Cửa sổ đích đang bị khóa, không thể hoán đổi vị trí.', 'info');
+        return;
+      }
       // HOÁN ĐỔI NGUYÊN TỬ (ATOMIC SWAP) VỊ TRÍ, KÍCH THƯỚC VÀ AUTOSCALE GIỮA 2 CỬA SỔ
       setWindows((prev) => {
         const curDragged = prev.find((w) => w.id === draggedId);
@@ -950,18 +1192,26 @@ function App() {
   };
 
   const handleTurboPurgeRAM = async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      showToast('Thu hồi WebView đóng băng chỉ khả dụng trong ứng dụng Desktop HTUNG.', 'info');
+      return;
+    }
     try {
       const res = await cleanMemory();
       if (res.success) {
-        alert(
-          `⚡ Đã giải phóng bộ nhớ RAM và dọn sạch cache thành công! (Đã giải phóng ${res.freedWebviews} webview)`
-        );
+        const msg =
+          res.freedWebviews > 0
+            ? `Đã thu hồi ${res.freedWebviews} WebView đóng băng (giữ nguyên cookie/phiên đăng nhập).`
+            : 'Không có WebView đóng băng cần thu hồi. Bật ❄️ hoặc Eco Mode để tạm ngưng cửa sổ ẩn.';
+        showToast(msg, 'info');
       } else {
-        console.warn('clean_memory trả về lỗi:', res.error);
+        showToast(`Thu hồi bộ nhớ thất bại: ${res.error || 'Lỗi không xác định'}`, 'error');
       }
     } catch (e) {
-      console.warn('Lỗi clean memory:', e);
+      showToast(
+        `Lỗi gọi clean_memory: ${e instanceof Error ? e.message : String(e)}`,
+        'error'
+      );
     }
   };
 
@@ -983,8 +1233,15 @@ function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isSettingsOpen) return;
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (isSettingsOpen || isWindowManagerOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
       if (!isWorkspaceFocused) return;
 
       const PAN_STEP = 50;
@@ -1008,118 +1265,157 @@ function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [zoomInKey, zoomOutKey, panUpKey, panDownKey, panLeftKey, panRightKey, isWorkspaceFocused, isSettingsOpen, zoomIn, zoomOut, panBy]);
 
-  // Helper giải nén và nạp dữ liệu workspace
-  const applyWorkspaceData = useCallback((data: any) => {
-    if (!data) return false;
-    if (data.windows && Array.isArray(data.windows) && data.windows.length > 0) {
-      const cleanedWindows = data.windows.map((w: WorkspaceWindow) => {
-        if (w.url && w.url.includes('auth.privy.io') && w.url.includes('embedded-wallets')) {
-          return { ...w, url: 'https://velo.xyz/chart', isFrozen: false };
+  // Helper áp dụng trọn vẹn snapshot đã chuẩn hóa (không sót field từ hồ sơ cũ - P1-06)
+  const applyNormalizedWorkspace = useCallback(
+    (normalized: VersionedWorkspaceData) => {
+      setWindows(normalized.windows);
+      setZoom(normalized.zoom);
+      setPan(normalized.pan);
+      setBgUrl(normalized.bgUrl);
+      setToolbarColor(normalized.toolbarColor);
+      setBgDim(normalized.bgDim);
+      setBgSize(normalized.bgSize);
+      setEcoMode(normalized.ecoMode);
+      setZoomInKey(normalized.zoomInKey);
+      setZoomOutKey(normalized.zoomOutKey);
+      setPanUpKey(normalized.panUpKey);
+      setPanDownKey(normalized.panDownKey);
+      setPanLeftKey(normalized.panLeftKey);
+      setPanRightKey(normalized.panRightKey);
+      setMusicPos(normalized.musicPos);
+      setMusicSize(normalized.musicSize);
+      setIsMusicWindowOpen(normalized.isMusicWindowOpen);
+      setBubbleGroup(
+        normalized.bubbleGroup ?? {
+          isActive: false,
+          layout: '3x2',
+          windowIds: [],
         }
-        if (w.url && w.url.includes('accounts.google.com/v3/signin/rejected')) {
-          return { ...w, url: 'https://www.coinglass.com', isFrozen: false };
-        }
-        if (w.url && w.url.includes('contacts.google.com/widget')) {
-          return { ...w, url: 'https://docs.google.com/spreadsheets', isFrozen: false };
-        }
-        return w;
-      });
-      setWindows(cleanedWindows);
-    }
-    if (data.zoom !== undefined) setZoom(data.zoom);
-    if (data.pan) setPan(data.pan);
-    if (data.bgUrl) setBgUrl(data.bgUrl);
-    if (data.toolbarColor) setToolbarColor(data.toolbarColor);
-    if (data.bgDim !== undefined) setBgDim(data.bgDim);
-    if (data.bgSize) setBgSize(data.bgSize);
-    if (data.ecoMode !== undefined) setEcoMode(data.ecoMode);
-    if (data.zoomInKey) setZoomInKey(data.zoomInKey);
-    if (data.zoomOutKey) setZoomOutKey(data.zoomOutKey);
-    if (data.panUpKey) setPanUpKey(data.panUpKey);
-    if (data.panDownKey) setPanDownKey(data.panDownKey);
-    if (data.panLeftKey) setPanLeftKey(data.panLeftKey);
-    if (data.panRightKey) setPanRightKey(data.panRightKey);
-    if (data.musicPos) setMusicPos(data.musicPos);
-    if (data.musicSize) setMusicSize(data.musicSize);
-    if (data.isMusicWindowOpen !== undefined) setIsMusicWindowOpen(data.isMusicWindowOpen);
-    if (data.bubbleGroup) setBubbleGroup(data.bubbleGroup);
-    return true;
-  }, [setPan, setZoom]);
+      );
+      revisionRef.current = normalized.revision ?? 0;
+    },
+    [setPan, setZoom]
+  );
 
-  // Hệ thống Tauri Rust Database + LocalStorage Kép: Kết nối trực tiếp với Rust Backend & Bộ nhớ dự phòng
+  // Nạp dữ liệu hồ sơ cục bộ + đối chiếu revision mới nhất giữa Rust DB và LocalStorage (P1-06)
   useEffect(() => {
     let isMounted = true;
     const hasBackend = isTauriRuntime();
+    corruptGuardRef.current = false;
+    loadedProfileRef.current = null;
 
-    const loadFallbackLocalStorage = () => {
+    const readLocalRaw = (): unknown => {
       try {
         const saved = localStorage.getItem('cw_saved_workspace_' + currentUser);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          return applyWorkspaceData(parsed);
-        }
-      } catch (err) {
-        console.warn('Lỗi đọc fallback localStorage:', err);
+        if (!saved) return null;
+        return JSON.parse(saved);
+      } catch {
+        return '__CORRUPT_LOCAL_JSON__';
       }
-      return false;
+    };
+
+    const finishWithReconcile = (dbLoad: unknown) => {
+      if (!isMounted) return;
+      activeProfileRef.current = currentUser;
+      const defaults = {
+        bgUrl: bgBlackholeImg,
+        screenWidth: window.innerWidth,
+        screenHeight: window.innerHeight,
+      };
+      const localRaw = readLocalRaw();
+      const result = pickNewestValidWorkspace(dbLoad, localRaw, defaults);
+
+      if (result.status === 'ok') {
+        applyNormalizedWorkspace(result.data);
+        if (result.protectDisk) {
+          // Backend báo corrupt/ioError nhưng local còn bản hợp lệ: nạp bản phục hồi cục bộ và KHÓA ghi đè tệp gốc!
+          corruptGuardRef.current = true;
+          setSaveStatus('corrupt');
+          setSaveError(
+            result.warning || 'Tệp gốc trên đĩa đang bị lỗi; tạm khóa ghi đè để bảo vệ dữ liệu gốc.'
+          );
+          showToast(
+            `Đã khôi phục tạm từ localStorage cho "${currentUser}". Tệp gốc bị lỗi trên đĩa được giữ nguyên không ghi đè.`,
+            'error'
+          );
+        } else {
+          setSaveStatus('saved');
+          setSaveError(result.warning ?? null);
+          if (result.warning) {
+            showToast(result.warning, 'info');
+          }
+        }
+      } else if (result.status === 'corrupt' || result.status === 'ioError') {
+        // KHÔNG BAO GIỜ biến lỗi đọc/file hỏng thành hồ sơ mới hay ghi đè preset mặc định! (R2-3)
+        corruptGuardRef.current = true;
+        applyNormalizedWorkspace(createFreshProfileDefaults(defaults));
+        setSaveStatus('corrupt');
+        setSaveError(result.error);
+        showToast(
+          `Hồ sơ "${currentUser}" gặp lỗi đọc/dữ liệu hỏng (${result.error}). Đã giữ nguyên tệp gốc & tạm khóa tự lưu.`,
+          'error'
+        );
+      } else {
+        // Hồ sơ hoàn toàn mới (Missing trên cả đĩa và localStorage)
+        if (currentUser === 'default') {
+          const fresh = createFreshProfileDefaults(defaults);
+          const fitted = computeFitViewport({
+            targetWindows: INITIAL_WINDOWS,
+            screenSize: { width: window.innerWidth, height: window.innerHeight },
+            safeInsets: DEFAULT_SAFE_INSETS,
+            bubbleHeaderAllowance: 42,
+          });
+          applyNormalizedWorkspace({
+            ...fresh,
+            windows: INITIAL_WINDOWS,
+            zoom: fitted.zoom,
+            pan: fitted.pan,
+            bubbleGroup: {
+              isActive: true,
+              layout: '3x2',
+              windowIds: INITIAL_WINDOWS.map((w) => w.id),
+            },
+          });
+        } else {
+          // Hồ sơ cục bộ mới khác 'default': khởi tạo sạch 100%, không rò rỉ dữ liệu từ hồ sơ trước
+          applyNormalizedWorkspace(createFreshProfileDefaults(defaults));
+        }
+        setSaveStatus('saved');
+        setSaveError(null);
+      }
+
+      loadedProfileRef.current = currentUser;
+      setIsLoaded(true);
     };
 
     if (hasBackend) {
       loadWorkspace(currentUser)
-        .then((dbData) => {
-          if (!isMounted) return;
-          const applied = applyWorkspaceData(dbData);
-          if (!applied) {
-            const fallbackApplied = loadFallbackLocalStorage();
-            if (!fallbackApplied) {
-              setWindows(INITIAL_WINDOWS);
-              const fitZoom = Number(
-                Math.min(0.85, Math.max(0.42, (window.innerWidth - 110) / 2600)).toFixed(2)
-              );
-              setZoom(fitZoom);
-              setBgUrl(bgBlackholeImg);
-              setPan({
-                x: Math.round(window.innerWidth / 2 - 10416 * fitZoom),
-                y: Math.round(window.innerHeight / 2 - 9998 * fitZoom + 18),
-              });
-              setEcoMode(false);
-            }
-          }
-          setIsLoaded(true);
-        })
+        .then((dbLoad) => finishWithReconcile(dbLoad))
         .catch((e: unknown) => {
-          if (!isMounted) return;
-          console.error('Lỗi đọc Backend Database, thử fallback sang localStorage:', e);
-          const fallbackApplied = loadFallbackLocalStorage();
-          if (!fallbackApplied) {
-            setWindows(INITIAL_WINDOWS);
-            setZoom(1);
-            setBgUrl(bgBlackholeImg);
-            setPan({ x: window.innerWidth / 2 - 10400, y: window.innerHeight / 2 - 10200 });
-            setEcoMode(false);
-          }
-          setIsLoaded(true);
+          const errMsg = e instanceof Error ? e.message : String(e);
+          console.error('Lỗi IPC đọc Backend Database:', errMsg);
+          // Lỗi IPC đọc backend PHẢI báo ioError để KHÔNG bao giờ biến thành hồ sơ trống & ghi đè preset!
+          finishWithReconcile({ status: 'ioError', error: `Lỗi IPC đọc dữ liệu: ${errMsg}` });
         });
     } else {
-      const fallbackApplied = loadFallbackLocalStorage();
-      if (!fallbackApplied) {
-        setPan({ x: window.innerWidth / 2 - 10400, y: window.innerHeight / 2 - 10200 });
-      }
-      queueMicrotask(() => {
-        if (!isMounted) return;
-        setIsLoaded(true);
-      });
+      queueMicrotask(() => finishWithReconcile({ status: 'missing' }));
     }
 
     return () => {
       isMounted = false;
     };
-  }, [currentUser, applyWorkspaceData, setPan, setZoom]);
+  }, [currentUser, applyNormalizedWorkspace, showToast]);
 
-  // Tự động đồng bộ lên Database & LocalStorage Kép khi có bất kỳ thay đổi nào (Debounce 400ms + Flush on Exit)
-  useEffect(() => {
-    if (isLoaded) {
-      const getPayloadData = (): WorkspaceData => ({
+  // Helper xây dựng payload kèm schemaVersion + revision + updatedAt
+  const buildSnapshotPayload = useCallback(
+    (bumpRevision: boolean): VersionedWorkspaceData => {
+      if (bumpRevision) {
+        revisionRef.current += 1;
+      }
+      return {
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        revision: revisionRef.current,
+        updatedAt: Date.now(),
         windows,
         zoom,
         pan,
@@ -1138,68 +1434,244 @@ function App() {
         musicSize,
         isMusicWindowOpen,
         bubbleGroup,
-      });
+      };
+    },
+    [
+      windows,
+      zoom,
+      pan,
+      bgUrl,
+      toolbarColor,
+      bgDim,
+      bgSize,
+      ecoMode,
+      zoomInKey,
+      zoomOutKey,
+      panUpKey,
+      panDownKey,
+      panLeftKey,
+      panRightKey,
+      musicPos,
+      musicSize,
+      isMusicWindowOpen,
+      bubbleGroup,
+    ]
+  );
 
-      // 1. Lưu tức thì (Synchronous) vào LocalStorage dự phòng để không bao giờ bị mất vị trí
+  // Hàng đợi ghi tuần tự per-profile có retry giới hạn, lọc ACK cũ & báo lỗi localStorage thật (P1-06, R2-3)
+  const flushSaveSnapshot = useCallback(
+    (profileId: string, payload: VersionedWorkspaceData): Promise<void> => {
+      if (corruptGuardRef.current) return Promise.resolve();
+
+      const rev = payload.revision ?? 0;
+      latestDispatchedRevRef.current[profileId] = Math.max(
+        latestDispatchedRevRef.current[profileId] ?? 0,
+        rev
+      );
+
+      let localSaveOk = true;
+      let localErrMsg: string | null = null;
       try {
-        localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(getPayloadData()));
+        localStorage.setItem('cw_saved_workspace_' + profileId, JSON.stringify(payload));
       } catch (err) {
+        localSaveOk = false;
+        localErrMsg = err instanceof Error ? err.message : 'Lỗi ghi localStorage';
         console.warn('Lỗi ghi localStorage:', err);
       }
 
-      // 2. Gửi Tauri IPC bất đồng bộ (Debounced 400ms) xuống Rust Database Engine
-      const timer = setTimeout(() => {
-        if (isTauriRuntime()) {
-          saveWorkspace(currentUser, getPayloadData()).catch((err) => {
-            console.warn('Lỗi lưu workspace xuống Rust backend:', err);
-          });
+      if (!isTauriRuntime()) {
+        if (activeProfileRef.current === profileId) {
+          if (localSaveOk) {
+            setSaveStatus('saved');
+            setSaveError(null);
+          } else {
+            // Không bao giờ báo Saved nếu localStorage lỗi ở browser mode!
+            setSaveStatus('error');
+            setSaveError(`Lưu trình duyệt thất bại: ${localErrMsg}`);
+          }
         }
-      }, 400);
+        return Promise.resolve();
+      }
 
-      const handleBeforeUnload = () => {
-        const payload = getPayloadData();
-        try {
-          localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(payload));
-        } catch {}
-        if (isTauriRuntime()) {
-          saveWorkspace(currentUser, payload).catch(() => {});
+      if (activeProfileRef.current === profileId) {
+        setSaveStatus('saving');
+      }
+
+      const prevQueue = saveQueuesRef.current[profileId] ?? Promise.resolve();
+      const task = prevQueue.then(async () => {
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const ack = await saveWorkspace(profileId, payload);
+            if (ack?.ok) {
+              // Chỉ đánh dấu Saved nếu vẫn đang ở đúng hồ sơ và KHÔNG có snapshot mới hơn đang chờ lưu!
+              if (
+                activeProfileRef.current === profileId &&
+                rev >= (latestDispatchedRevRef.current[profileId] ?? 0)
+              ) {
+                setSaveStatus('saved');
+                setSaveError(null);
+              }
+              return;
+            }
+            lastErr = new Error('Backend không xác nhận lưu (ok=false)');
+          } catch (err) {
+            lastErr = err;
+          }
         }
-      };
+        if (activeProfileRef.current === profileId) {
+          setSaveStatus('error');
+          setSaveError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+        }
+      });
+      saveQueuesRef.current[profileId] = task.catch(() => {});
+      return task;
+    },
+    []
+  );
 
-      window.addEventListener('beforeunload', handleBeforeUnload);
-
-      return () => {
-        clearTimeout(timer);
-        window.removeEventListener('beforeunload', handleBeforeUnload);
-      };
+  // Tự động lưu: ghi bản phục hồi localStorage TỨC THÌ (sống sót nếu kill < 400ms), debounce IPC đĩa 400ms (P1-06, R2-3)
+  useEffect(() => {
+    if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
+    if (isDragging || isPanning) {
+      setSaveStatus('dirty');
+      return;
     }
-  }, [
-    windows,
-    zoom,
-    pan,
-    bgUrl,
-    toolbarColor,
-    bgDim,
-    bgSize,
-    ecoMode,
-    zoomInKey,
-    zoomOutKey,
-    panUpKey,
-    panDownKey,
-    panLeftKey,
-    panRightKey,
-    musicPos,
-    musicSize,
-    isMusicWindowOpen,
-    bubbleGroup,
+
+    const snapshot = buildSnapshotPayload(true);
+    latestPayloadRef.current = snapshot;
+    latestDispatchedRevRef.current[currentUser] = Math.max(
+      latestDispatchedRevRef.current[currentUser] ?? 0,
+      snapshot.revision ?? 0
+    );
+
+    // Ghi ngay bản khôi phục localStorage (0ms delay) để chống mất thay đổi khi bị kill trước 400ms
+    let localImmediateOk = true;
+    let localImmediateErr: string | null = null;
+    try {
+      localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(snapshot));
+    } catch (err) {
+      localImmediateOk = false;
+      localImmediateErr = err instanceof Error ? err.message : 'Lỗi ghi localStorage';
+    }
+
+    if (!isTauriRuntime()) {
+      if (localImmediateOk) {
+        setSaveStatus('saved');
+        setSaveError(null);
+      } else {
+        setSaveStatus('error');
+        setSaveError(`Lưu trình duyệt thất bại: ${localImmediateErr}`);
+      }
+      return;
+    }
+
+    setSaveStatus('dirty');
+    const timer = window.setTimeout(() => {
+      flushSaveSnapshot(currentUser, snapshot);
+    }, 400);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isLoaded, currentUser, isDragging, isPanning, buildSnapshotPayload, flushSaveSnapshot]);
+
+  // Refs ổn định cho onCloseRequested để không bao giờ đăng ký trùng listener khi state thay đổi
+  const closeFlushContextRef = useRef({
     isLoaded,
     currentUser,
-  ]);
+    buildSnapshotPayload,
+    flushSaveSnapshot,
+  });
+  closeFlushContextRef.current = {
+    isLoaded,
+    currentUser,
+    buildSnapshotPayload,
+    flushSaveSnapshot,
+  };
 
-  const handleLogin = (account: string) => {
-    localStorage.setItem('cw_user', account);
+  // Flush an toàn khi đóng ứng dụng — LUÔN tạo snapshot tươi ngay cả khi đang kéo/pan (R2-3)
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      const ctx = closeFlushContextRef.current;
+      if (!ctx.isLoaded || loadedProfileRef.current !== ctx.currentUser || corruptGuardRef.current) return;
+      const payload = ctx.buildSnapshotPayload(true);
+      latestPayloadRef.current = payload;
+      try {
+        localStorage.setItem('cw_saved_workspace_' + ctx.currentUser, JSON.stringify(payload));
+      } catch {}
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    let disposed = false;
+    let unlistenClose: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      let flushing = false;
+      getCurrentWindow()
+        .onCloseRequested(async () => {
+          if (flushing) return;
+          const ctx = closeFlushContextRef.current;
+          if (!ctx.isLoaded || loadedProfileRef.current !== ctx.currentUser || corruptGuardRef.current) {
+            return;
+          }
+          flushing = true;
+          try {
+            // Tạo snapshot TƯƠI ngay tại thời điểm đóng (không dùng latestPayloadRef cũ lúc đang drag/pan!)
+            const payload = ctx.buildSnapshotPayload(true);
+            latestPayloadRef.current = payload;
+            await Promise.race([
+              ctx.flushSaveSnapshot(ctx.currentUser, payload),
+              new Promise((r) => setTimeout(r, 1500)),
+            ]);
+          } catch {
+            // Best-effort flush before window destroy
+          }
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenClose = fn;
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      unlistenClose?.();
+    };
+  }, []);
+
+  const handleLogin = async (nextAccount: string) => {
+    const targetAccount = nextAccount.trim() || 'default';
+    if (targetAccount === currentUser) return;
+
+    // Flush snapshot TƯƠI của hồ sơ đang mở TRƯỚC khi chuyển sang hồ sơ mới (kể cả khi đang kéo/pan - R2-3)
+    if (isLoaded && loadedProfileRef.current === currentUser && !corruptGuardRef.current) {
+      const payload = buildSnapshotPayload(true);
+      latestPayloadRef.current = payload;
+      await flushSaveSnapshot(currentUser, payload);
+    }
+
+    // Dọn sạch trạng thái tạm thời để không rò rỉ sang hồ sơ mới
+    cancelHoldTimer();
+    setEjectReadyWinId(null);
+    setInjectReadyWinId(null);
+    setDraggingWinId(null);
+    setSwapTargetId(null);
+    swapTargetIdRef.current = null;
+    setIsWindowManagerOpen(false);
+    setPlaylist([]);
+    setCurrentTrackIndex(-1);
+    setIsMusicPlaying(false);
+    setWindowStatuses({});
+    latestPayloadRef.current = null;
+
+    localStorage.setItem('cw_user', targetAccount);
     setIsLoaded(false);
-    setCurrentUser(account);
+    setCurrentUser(targetAccount);
   };
 
   if (!isLoaded) {
@@ -1222,8 +1694,8 @@ function App() {
 
   return (
     <div
-      className={`viewport ${isPanning ? 'panning' : ''}`}
-      onWheel={handleWheel}
+      className={`viewport ${isPanning || selectedTool === 'pan' ? 'panning' : ''} ${ecoMode ? 'eco-mode' : ''}`}
+      onWheel={handleCanvasWheel}
       onMouseDown={handlePanStart}
       style={
         {
@@ -1234,6 +1706,19 @@ function App() {
         } as React.CSSProperties
       }
     >
+      {dockToast && (
+        <div className={`dock-toast-banner ${dockToast.kind}`} role="alert">
+          <span>{dockToast.text}</span>
+          <button
+            type="button"
+            className="wm-mini-btn"
+            onClick={() => setDockToast(null)}
+            aria-label="Đóng thông báo"
+          >
+            ✕
+          </button>
+        </div>
+      )}
       <div
         className="workspace-pan-container"
         style={{
@@ -1311,9 +1796,47 @@ function App() {
             </div>
           )}
 
-          {windows.map((win) => (
+          {windows.map((win, winIdx) => {
+            // [P0-05] Kiểm tra cửa sổ DOM nằm trên (như Lịch kinh tế hoặc MusicPlayer) có che cửa sổ native này không
+            const occludedByHigherDom =
+              win.url !== 'app://forex-calendar' &&
+              ((isMusicWindowOpen &&
+                musicZIndex > win.zIndex &&
+                rectsOverlap(win, { x: musicPos.x, y: musicPos.y, width: musicSize.width, height: musicSize.height })) ||
+                windows.some(
+                  (other) =>
+                    other.id !== win.id &&
+                    other.url === 'app://forex-calendar' &&
+                    other.zIndex > win.zIndex &&
+                    rectsOverlap(win, other)
+                ));
+
+            const isHoldOrDragHidden =
+              holdingWinId === win.id ||
+              draggingWinId === win.id ||
+              ejectReadyWinId === win.id ||
+              injectReadyWinId === win.id ||
+              swapTargetId === win.id ||
+              (injectReadyWinId !== null &&
+                bubbleGroup.isActive &&
+                bubbleGroup.windowIds.includes(win.id));
+
+            const isWindowOverlayHidden =
+              isSettingsOpen || isWindowManagerOpen || isHoldOrDragHidden || occludedByHigherDom;
+
+            const occlusionReason = isSettingsOpen
+              ? 'Đang mở bảng Cài đặt'
+              : isWindowManagerOpen
+              ? 'Đang mở danh sách quản lý cửa sổ'
+              : occludedByHigherDom
+              ? 'Đang bị che bởi cửa sổ tiện ích phía trên (bấm để đưa lên)'
+              : isHoldOrDragHidden
+              ? 'Đang kéo / sắp xếp vị trí cửa sổ'
+              : null;
+
+            return (
             <Rnd
-              key={win.id}
+              key={`${currentUser}:${win.id}`}
               className={`workspace-window-rnd ${win.id === swapTargetId ? 'window-swap-target' : ''} ${win.id === draggingWinId ? 'window-is-dragging-bubble' : ''} ${win.id === ejectReadyWinId ? 'window-eject-ready' : ''} ${win.id === injectReadyWinId ? 'window-inject-ready' : ''}`}
               default={{
                 x: win.x,
@@ -1356,10 +1879,9 @@ function App() {
                   )
                 );
               }}
-              onMouseDown={(e) => {
+              onMouseDown={() => {
                 bringToFront(win.id);
                 setIsWorkspaceFocused(false);
-                startHoldTimer(win.id, e.clientX, e.clientY);
               }}
             >
               <WorkspaceWindowView
@@ -1368,17 +1890,36 @@ function App() {
                 ecoMode={ecoMode}
                 canvasZoom={zoom}
                 canvasPan={pan}
-                isOverlayHidden={
-                  isSettingsOpen ||
-                  holdingWinId === win.id ||
-                  draggingWinId === win.id ||
-                  ejectReadyWinId === win.id ||
-                  injectReadyWinId === win.id ||
-                  swapTargetId === win.id ||
-                  (injectReadyWinId !== null &&
-                    bubbleGroup.isActive &&
-                    bubbleGroup.windowIds.includes(win.id))
-                }
+                isOverlayHidden={isWindowOverlayHidden}
+                occlusionReason={occlusionReason}
+                spawnDelayMs={winIdx * 120}
+                onHeaderPointerDown={(e) => {
+                  if (e.button === 0) {
+                    startHoldTimer(win.id, e.clientX, e.clientY);
+                  }
+                }}
+                onStatusChange={(status, errorMsg) => {
+                  setWindowStatuses((prev) => {
+                    const existing = prev[win.id];
+                    if (existing && existing.status === status && existing.error === errorMsg) {
+                      return prev;
+                    }
+                    return { ...prev, [win.id]: { status, error: errorMsg } };
+                  });
+                }}
+                onNativeGenChange={(gen) => {
+                  if (gen === null) {
+                    delete nativeGensRef.current[win.id];
+                  } else {
+                    nativeGensRef.current[win.id] = gen;
+                  }
+                }}
+                onNativeCloseError={(gen, errorMsg) => {
+                  setCloseTombstones((prev) => {
+                    const filtered = prev.filter((t) => !(t.id === win.id && t.generation === gen));
+                    return [...filtered, { id: win.id, generation: gen, url: win.url, error: errorMsg }];
+                  });
+                }}
                 onToggleAutoScale={() => toggleAutoScale(win.id)}
                 onToggleFreeze={() => toggleFreeze(win.id)}
                 onToggleLock={() => toggleLock(win.id)}
@@ -1425,7 +1966,8 @@ function App() {
                 </div>
               )}
             </Rnd>
-          ))}
+            );
+          })}
 
           {/* CỬA SỔ TRÌNH PHÁT NHẠC */}
           <Rnd
@@ -1498,6 +2040,8 @@ function App() {
         setActiveTab={setActiveTab}
         currentUser={currentUser}
         onLogin={handleLogin}
+        saveStatus={saveStatus}
+        saveError={saveError}
         bgUrl={bgUrl}
         setBgUrl={setBgUrl}
         bgDim={bgDim}
@@ -1528,18 +2072,31 @@ function App() {
       />
 
       {/* THANH CÔNG CỤ DỌC BÊN TRÁI (LEFT SIDEBAR DOCK - MONOCHROMATIC BO GÓC NHẸ) */}
-      <div className="left-sidebar-dock" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="left-sidebar-dock"
+        onMouseDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
+      >
         <button 
-          className={`sidebar-btn ${!isPanning ? 'active' : ''}`} 
-          onClick={() => setIsPanning(false)} 
+          type="button"
+          className={`sidebar-btn ${selectedTool === 'select' ? 'active' : ''}`} 
+          onClick={() => {
+            setSelectedTool('select');
+            setIsPanning(false);
+          }} 
+          aria-label="Con trỏ chọn"
+          aria-pressed={selectedTool === 'select'}
           title="Con trỏ chọn (Select)"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 3l7 18 3-7 7-3L3 3z"/></svg>
         </button>
         <button 
-          className={`sidebar-btn ${isPanning ? 'active' : ''}`} 
-          onClick={() => setIsPanning(true)} 
-          title="Bàn tay kéo không gian (Pan Canvas)"
+          type="button"
+          className={`sidebar-btn ${selectedTool === 'pan' ? 'active' : ''}`} 
+          onClick={() => setSelectedTool('pan')} 
+          aria-label="Bàn tay kéo không gian"
+          aria-pressed={selectedTool === 'pan'}
+          title="Bàn tay kéo không gian (Giữ chuột trái để kéo Canvas)"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 11V6a2 2 0 0 0-4 0v5M14 10V4a2 2 0 0 0-4 0v7M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-16 0"/></svg>
         </button>
@@ -1624,7 +2181,11 @@ function App() {
       </div>
 
       {/* THANH DOCK NẰM TRÊN CÙNG */}
-      <div className="dock-wrapper" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="dock-wrapper"
+        onMouseDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
+      >
         <div className="dock-bar">
         
         {/* Workspace Canvas Tag - Bare typography without frame */}
@@ -1636,10 +2197,180 @@ function App() {
 
         {/* Cụm nút điều khiển Không Gian (Zoom & Pan) */}
         <div className="dock-controls">
-          <button className="control-btn" onClick={zoomOut} title="Thu nhỏ">-</button>
+          <button type="button" className="control-btn" onClick={zoomOut} aria-label="Thu nhỏ" title="Thu nhỏ">-</button>
           <span className="zoom-text font-mono">{Math.round(zoom * 100)}%</span>
-          <button className="control-btn" onClick={zoomIn} title="Phóng to">+</button>
-          <button className="control-btn" onClick={resetView} title="Trở về trung tâm">⌂</button>
+          <button type="button" className="control-btn" onClick={zoomIn} aria-label="Phóng to" title="Phóng to">+</button>
+          <button type="button" className="control-btn" onClick={handleHomeFit} aria-label="Căn vừa màn hình" title="Home — Căn vừa tất cả cửa sổ vào màn hình">⌂</button>
+        </div>
+
+        <div className="dock-divider" />
+
+        {/* [P0-01] DANH SÁCH QUẢN LÝ CỬA SỔ CỐ ĐỊNH — LUÔN FOCUS & ĐÓNG ĐƯỢC MỌI CỬA SỔ */}
+        <div className="dock-win-mgr-anchor">
+          <button
+            type="button"
+            className={`dock-win-mgr-btn ${isWindowManagerOpen ? 'active' : ''}`}
+            onClick={() => setIsWindowManagerOpen((v) => !v)}
+            aria-expanded={isWindowManagerOpen}
+            aria-label={`Quản lý ${windows.length} cửa sổ`}
+            title="Danh sách tất cả cửa sổ đang mở (Focus / Đóng nhanh)"
+          >
+            <span>Cửa sổ ({windows.length})</span>
+          </button>
+
+          {isWindowManagerOpen && (
+            <div
+              className="window-manager-popover"
+              role="dialog"
+              aria-label="Danh sách cửa sổ"
+              onWheel={(e) => e.stopPropagation()}
+            >
+              <div className="wm-header">
+                <span>QUẢN LÝ CỬA SỔ ({windows.length})</span>
+                <div className="wm-header-actions">
+                  <button
+                    type="button"
+                    className="wm-mini-btn"
+                    title="Chỉ tách nhẹ các cửa sổ có tọa độ chồng khít nhau (không thay đổi cửa sổ khác)"
+                    onClick={() => {
+                      const res = separateExactOverlappingWindows(windows);
+                      if (res.movedCount > 0) {
+                        setWindows(res.windows);
+                        showToast(`Đã tách nhẹ ${res.movedCount} cửa sổ bị chồng khít nhau.`, 'info');
+                      } else {
+                        showToast('Không có cửa sổ nào bị chồng khít tọa độ.', 'info');
+                      }
+                    }}
+                  >
+                    Tách ô chồng
+                  </button>
+                  {bubbleGroup.isActive && memberWindows.length > 0 && (
+                    <button
+                      type="button"
+                      className="wm-mini-btn"
+                      onClick={() => {
+                        fitViewportToWindows(memberWindows, true);
+                        setIsWindowManagerOpen(false);
+                      }}
+                    >
+                      Fit nhóm
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="wm-mini-btn"
+                    onClick={() => {
+                      fitViewportToWindows(windows, bubbleGroup.isActive && memberWindows.length > 0);
+                      setIsWindowManagerOpen(false);
+                    }}
+                  >
+                    Fit tất cả
+                  </button>
+                </div>
+              </div>
+              <div className="wm-list">
+                {closeTombstones.length > 0 && (
+                  <div style={{ padding: '6px 8px', borderBottom: '1px solid rgba(239,68,68,0.35)', background: 'rgba(239,68,68,0.12)' }}>
+                    <div style={{ fontSize: 10.5, fontWeight: 700, color: '#fca5a5', marginBottom: 4 }}>
+                      ⚠️ WebView chưa đóng hẳn ({closeTombstones.length})
+                    </div>
+                    {closeTombstones.map((tomb) => (
+                      <div key={`${tomb.id}-${tomb.generation ?? 'na'}`} className="wm-item">
+                        <div className="wm-item-info">
+                          <span className="wm-item-domain" title={tomb.error}>
+                            {tomb.url}
+                          </span>
+                          <div className="wm-item-meta">
+                            <span className="wm-pill error">{tomb.error}</span>
+                          </div>
+                        </div>
+                        <div className="wm-item-actions">
+                          <button
+                            type="button"
+                            className="wm-act-btn danger"
+                            onClick={() => retryCloseTombstone(tomb)}
+                          >
+                            Thử đóng lại
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {windows.length === 0 ? (
+                  <div className="wm-empty">Không có cửa sổ nào đang mở.</div>
+                ) : (
+                  windows.map((w) => {
+                    const offscreen = isWindowOffscreen(
+                      w,
+                      { pan, zoom },
+                      { width: window.innerWidth, height: window.innerHeight },
+                      DEFAULT_SAFE_INSETS
+                    );
+                    const st = windowStatuses[w.id]?.status;
+                    const pillClass = w.isFrozen
+                      ? 'frozen'
+                      : st === 'error'
+                      ? 'error'
+                      : offscreen
+                      ? 'offscreen'
+                      : 'active';
+                    const pillLabel = w.isFrozen
+                      ? 'Đóng băng'
+                      : st === 'error'
+                      ? 'Lỗi'
+                      : offscreen
+                      ? 'Ngoài khung'
+                      : 'Hiển thị';
+                    const inBubble = bubbleGroup.isActive && bubbleGroup.windowIds.includes(w.id);
+                    let domainLabel = w.url;
+                    if (w.url === 'app://forex-calendar') {
+                      domainLabel = 'Lịch Kinh Tế Forex Factory';
+                    } else {
+                      try {
+                        domainLabel = new URL(w.url).host;
+                      } catch {
+                        domainLabel = w.url;
+                      }
+                    }
+                    return (
+                      <div key={w.id} className="wm-item">
+                        <div className="wm-item-info">
+                          <span className="wm-item-domain" title={w.url}>
+                            {domainLabel}
+                          </span>
+                          <div className="wm-item-meta">
+                            <span className={`wm-pill ${pillClass}`}>{pillLabel}</span>
+                            {inBubble && <span className="wm-pill grouped">Bong bóng</span>}
+                            {w.isLocked && <span className="wm-pill grouped">🔒</span>}
+                          </div>
+                        </div>
+                        <div className="wm-item-actions">
+                          <button
+                            type="button"
+                            className="wm-act-btn"
+                            onClick={() => focusWindowInView(w.id)}
+                            title="Đưa cửa sổ vào giữa màn hình"
+                          >
+                            Focus
+                          </button>
+                          <button
+                            type="button"
+                            className="wm-act-btn danger"
+                            onClick={() => closeWindow(w.id)}
+                            aria-label={`Đóng ${domainLabel}`}
+                            title="Đóng cửa sổ này"
+                          >
+                            Đóng
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="dock-divider" />
@@ -1694,6 +2425,7 @@ function App() {
           }}
         />
         <button 
+          type="button"
           className="paste-btn"
           onClick={async () => {
             try {
@@ -1702,9 +2434,12 @@ function App() {
                 addWindow(text.trim());
                 const input = document.getElementById('dock-input-field') as HTMLInputElement;
                 if (input) input.value = '';
+              } else {
+                showToast('Clipboard đang trống — hãy sao chép một đường dẫn web trước.', 'info');
               }
             } catch (err) {
               console.error('Không thể đọc Clipboard', err);
+              showToast('Không thể đọc Clipboard — hãy dán trực tiếp vào ô địa chỉ (Ctrl+K).', 'error');
             }
           }}
         >
@@ -1716,9 +2451,11 @@ function App() {
         {/* CỤM NÚT TIỆN ÍCH TIA SÉT & CÀI ĐẶT CĂN CHỈNH KHOẢNG CÁCH - VECTOR MONOCHROME SVGS */}
         <div className="dock-actions-group">
           <button 
+            type="button"
             className="dock-action-btn purge-btn" 
             onClick={handleTurboPurgeRAM} 
-            title="Giải phóng RAM & Dọn dẹp cache tức thì (Turbo Purge)"
+            aria-label="Thu hồi WebView đóng băng"
+            title="Thu hồi các cửa sổ WebView đang đóng băng (không xóa cookie đăng nhập)"
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />

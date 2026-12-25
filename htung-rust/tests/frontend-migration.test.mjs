@@ -65,12 +65,24 @@ test('PHASE 1B: Zero remaining window.ipcRenderer references in htung-rust/src/*
   assert.deepEqual(offenders, [], `Found leftover Electron ipcRenderer in: ${offenders.join(', ')}`);
 });
 
-test('PHASE 1B: ForexCalendar.tsx uses fetchForexCalendar bridge and handles { error } payloads', () => {
+test('PHASE 1B & P2-13: ForexCalendar.tsx uses fetchForexCalendar bridge, schema validation & out-of-order request guard', () => {
   const forexPath = path.join(SRC_DIR, 'ForexCalendar.tsx');
   const content = fs.readFileSync(forexPath, 'utf8');
   assert.match(content, /from\s+["']\.\/core\/bridge\/tauriBridge["']/);
-  assert.match(content, /fetchForexCalendar\(\)/);
-  assert.match(content, /['"]error['"]\s+in\s+result/);
+  assert.match(content, /fetchForexCalendar\(/);
+  assert.match(content, /normalizeForexResponse/);
+  assert.match(content, /reqSeqRef/);
+});
+
+test('P2-14 & P1-08: MusicPlayer volume effect is decoupled from URL.createObjectURL & SettingsModal has no fake Google OAuth / 100% RAM claims', () => {
+  const musicContent = fs.readFileSync(path.join(SRC_DIR, 'components', 'music', 'MusicPlayer.tsx'), 'utf8');
+  const loadEffect = musicContent.match(/useEffect\(\(\)\s*=>\s*\{[\s\S]*?URL\.createObjectURL[\s\S]*?\},\s*\[([^\]]*)\]\)/);
+  assert.ok(loadEffect, 'MusicPlayer must have a URL.createObjectURL effect');
+  assert.equal(/\bvolume\b/.test(loadEffect[1]), false, 'volume MUST NOT be in URL.createObjectURL effect dependencies');
+
+  const settingsContent = fs.readFileSync(path.join(SRC_DIR, 'components', 'settings', 'SettingsModal.tsx'), 'utf8');
+  assert.equal(settingsContent.includes("onLogin('google_user')"), false, 'Fake Google login handler must be removed');
+  assert.equal(settingsContent.includes('100% RAM'), false, 'Unverified 100% RAM claim must be removed');
 });
 
 test('PHASE 2: WorkspaceWindowView.tsx replaces Electron <webview> with Native WebView2 host', () => {
@@ -85,18 +97,20 @@ test('PHASE 2: WorkspaceWindowView.tsx replaces Electron <webview> with Native W
   assert.match(content, /webviewFreeze/);
   assert.match(content, /webviewUnfreeze/);
   assert.match(content, /webviewClose/);
-  // QA-FE-03 & QA-FE-04 regression checks
+  // QA-FE-03 & P1-11 regression checks: uses shared URL validator & fallbackUrl
   assert.match(content, /fallbackUrl:\s*winUrlRef\.current/);
-  assert.match(content, /function\s+isBlockedNoiseUrl[\s\S]{0,120}\.toLowerCase\(\)/);
+  assert.match(content, /isBlockedNoiseUrl/);
+  assert.match(content, /normalizeAndValidateUrl/);
 });
 
-test('PHASE 2 REGRESSION (QA-FE-01/02/04): App.tsx hides native WebView2 during drag/hold/eject/inject/swap and removes Electron webview tag check', () => {
+test('PHASE 2 REGRESSION (QA-FE-01/02/04 & P0-05): App.tsx hides native WebView2 during drag/hold/eject/inject/swap/occlusion and removes Electron webview tag check', () => {
   const appPath = path.join(SRC_DIR, 'App.tsx');
   const content = fs.readFileSync(appPath, 'utf8');
 
-  assert.match(content, /isOverlayHidden=\{[\s\S]*draggingWinId === win\.id/);
-  assert.match(content, /isOverlayHidden=\{[\s\S]*ejectReadyWinId === win\.id/);
-  assert.match(content, /isOverlayHidden=\{[\s\S]*injectReadyWinId === win\.id/);
-  assert.match(content, /isOverlayHidden=\{[\s\S]*swapTargetId === win\.id/);
+  assert.match(content, /draggingWinId === win\.id/);
+  assert.match(content, /ejectReadyWinId === win\.id/);
+  assert.match(content, /injectReadyWinId === win\.id/);
+  assert.match(content, /swapTargetId === win\.id/);
+  assert.match(content, /isOverlayHidden=\{isWindowOverlayHidden\}/);
   assert.equal(/tagName\.toLowerCase\(\)\s*===\s*['"]webview['"]/.test(content), false, 'Leftover Electron webview tagName check found in App.tsx');
 });

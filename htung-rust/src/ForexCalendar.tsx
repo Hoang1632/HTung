@@ -1,60 +1,14 @@
-import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef, Fragment } from "react";
 import "./ForexCalendar.css";
-import { fetchForexCalendar, type CalendarEvent } from "./core/bridge/tauriBridge";
-
-interface GroupedDay {
-  dateLabel: string;
-  events: CalendarEvent[];
-}
-
-const WEEKDAY_VI: Record<number, string> = {
-  0: "Chủ Nhật",
-  1: "Thứ Hai",
-  2: "Thứ Ba",
-  3: "Thứ Tư",
-  4: "Thứ Năm",
-  5: "Thứ Sáu",
-  6: "Thứ Bảy",
-};
-
-function formatDayLabel(dateStr: string): string {
-  const d = new Date(dateStr);
-  const wd = WEEKDAY_VI[d.getDay()] || "";
-  const day = d.getDate().toString().padStart(2, "0");
-  const month = (d.getMonth() + 1).toString().padStart(2, "0");
-  const year = d.getFullYear();
-  return `${wd} – Ngày ${day}/${month}/${year}`;
-}
-
-function formatTimeVi(dateStr: string): string {
-  const d = new Date(dateStr);
-  const h = d.getHours();
-  const m = d.getMinutes();
-  const mm = m.toString().padStart(2, "0");
-  if (h === 0 && m === 0) return "Cả ngày";
-  let period = "sáng";
-  if (h >= 12 && h < 18) period = "chiều";
-  else if (h >= 18) period = "tối";
-  const h12 = h > 12 ? h - 12 : h === 0 ? 12 : h;
-  return `${h12}:${mm} ${period}`;
-}
-
-function dateKey(dateStr: string): string {
-  const d = new Date(dateStr);
-  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-}
-
-function groupByDay(events: CalendarEvent[]): GroupedDay[] {
-  const map = new Map<string, GroupedDay>();
-  for (const ev of events) {
-    const key = dateKey(ev.date);
-    if (!map.has(key)) {
-      map.set(key, { dateLabel: formatDayLabel(ev.date), events: [] });
-    }
-    map.get(key)!.events.push(ev);
-  }
-  return Array.from(map.values());
-}
+import { fetchForexCalendar } from "./core/bridge/tauriBridge";
+import {
+  formatEventTime,
+  getLocalTimezoneLabel,
+  groupEventsByDay,
+  normalizeForexResponse,
+  type CalendarEvent,
+  type ForexCalendarPayload,
+} from "./core/forex/forexValidation";
 
 function getCurrencyFlag(country: string): string {
   const flags: Record<string, string> = {
@@ -72,68 +26,91 @@ function getCurrencyFlag(country: string): string {
   return flags[country] || "🏳️";
 }
 
+function formatUpdatedClock(epochMs: number | null): string {
+  if (!epochMs || !Number.isFinite(epochMs)) return "Chưa rõ";
+  try {
+    const d = new Date(epochMs);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    const mon = String(d.getMonth() + 1).padStart(2, "0");
+    return `${hh}:${mm}:${ss} (${day}/${mon})`;
+  } catch {
+    return "Chưa rõ";
+  }
+}
+
 export interface ForexCalendarProps {
   onResetWindowSize?: () => void;
 }
 
 export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
-  const [data, setData] = useState<CalendarEvent[]>([]);
+  const [payload, setPayload] = useState<ForexCalendarPayload>({
+    events: [],
+    fetchedAt: null,
+    cachedAt: null,
+    stale: false,
+    source: "ForexFactory.com",
+    droppedCount: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<string>("all"); // all | high | medium | low
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const reqSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+  const tzLabel = useMemo(() => getLocalTimezoneLabel(), []);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadData = useCallback(async (forceRefresh = false) => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
     try {
-      const result = await fetchForexCalendar();
+      const raw = await fetchForexCalendar(forceRefresh);
+      // Out-of-order response guard (P2-13): ignore stale responses from older requests
+      if (!mountedRef.current || reqSeqRef.current !== reqId) return;
 
-      if (result && !Array.isArray(result) && 'error' in result) {
-        throw new Error(result.error);
+      const normalized = normalizeForexResponse(raw);
+      if (normalized.error && normalized.events.length === 0) {
+        setPayload(normalized);
+        setError(normalized.error);
+      } else {
+        setPayload(normalized);
+        setError(null);
       }
-      const filtered = Array.isArray(result) ? result : [];
-      setData(filtered);
-      setError(null);
-    } catch (err: any) {
-      setError(err?.message || "Không thể tải dữ liệu lịch kinh tế");
+    } catch (err: unknown) {
+      if (!mountedRef.current || reqSeqRef.current !== reqId) return;
+      const msg = err instanceof Error ? err.message : "Không thể tải dữ liệu lịch kinh tế";
+      setError(msg);
+      setPayload((prev) =>
+        prev.events.length > 0 ? { ...prev, stale: true, error: msg } : prev
+      );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    let ignore = false;
-    const initialFetch = async () => {
-      try {
-        const result = await fetchForexCalendar();
+    loadData(false);
+  }, [loadData]);
 
-        if (ignore) return;
-        if (result && !Array.isArray(result) && 'error' in result) {
-          throw new Error(result.error);
-        }
-        const filtered = Array.isArray(result) ? result : [];
-        setData(filtered);
-        setError(null);
-      } catch (err: any) {
-        if (!ignore) setError(err?.message || "Không thể tải dữ liệu lịch kinh tế");
-      } finally {
-        if (!ignore) setLoading(false);
-      }
-    };
+  const data: CalendarEvent[] = payload.events;
 
-    initialFetch();
-    return () => {
-      ignore = true;
-    };
-  }, []);
-
-  // Tính số lượng sự kiện theo mức tác động
   const counts = useMemo(() => {
     let high = 0;
     let medium = 0;
     let low = 0;
     for (const item of data) {
-      const imp = item.impact.toLowerCase();
+      const imp = (item.impact || "").toLowerCase();
       if (imp === "high") high++;
       else if (imp === "medium") medium++;
       else if (imp === "low") low++;
@@ -141,11 +118,11 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
     return { all: data.length, high, medium, low };
   }, [data]);
 
-  // Bộ lọc dữ liệu kết hợp từ khóa tìm kiếm
   const filteredData = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return data.filter((e) => {
-      const matchImpact = filter === "all" || e.impact.toLowerCase() === filter;
-      const q = searchQuery.trim().toLowerCase();
+      const imp = (e.impact || "").toLowerCase();
+      const matchImpact = filter === "all" || imp === filter;
       const matchSearch =
         q === "" ||
         e.title.toLowerCase().includes(q) ||
@@ -154,7 +131,9 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
     });
   }, [data, filter, searchQuery]);
 
-  const grouped = useMemo(() => groupByDay(filteredData), [filteredData]);
+  const grouped = useMemo(() => groupEventsByDay(filteredData), [filteredData]);
+  const updatedMs = payload.fetchedAt ?? payload.cachedAt;
+  const isStale = payload.stale || Boolean(payload.error);
 
   return (
     <div className="ff-app" onWheel={(e) => e.stopPropagation()}>
@@ -196,8 +175,10 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
             />
             {searchQuery && (
               <button
+                type="button"
                 className="ff-search-clear"
                 onClick={() => setSearchQuery("")}
+                aria-label="Xóa tìm kiếm"
                 title="Xóa tìm kiếm"
               >
                 ✕
@@ -208,12 +189,14 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
           {/* Cụm bộ lọc tác động */}
           <div className="ff-filter-group">
             <button
+              type="button"
               className={`ff-filter-btn ${filter === "all" ? "active" : ""}`}
               onClick={() => setFilter("all")}
             >
               Tất cả <span className="ff-badge-count">{counts.all}</span>
             </button>
             <button
+              type="button"
               className={`ff-filter-btn ff-f-high ${filter === "high" ? "active" : ""}`}
               onClick={() => setFilter("high")}
             >
@@ -221,6 +204,7 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
               <span className="ff-badge-count">{counts.high}</span>
             </button>
             <button
+              type="button"
               className={`ff-filter-btn ff-f-med ${filter === "medium" ? "active" : ""}`}
               onClick={() => setFilter("medium")}
             >
@@ -228,6 +212,7 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
               <span className="ff-badge-count">{counts.medium}</span>
             </button>
             <button
+              type="button"
               className={`ff-filter-btn ff-f-low ${filter === "low" ? "active" : ""}`}
               onClick={() => setFilter("low")}
             >
@@ -236,11 +221,12 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
             </button>
           </div>
 
-          {/* Nút căn chỉnh kích thước chuẩn nếu cửa sổ bị thu quá nhỏ */}
           {onResetWindowSize && (
             <button
+              type="button"
               className="ff-action-btn"
               onClick={onResetWindowSize}
+              aria-label="Khôi phục kích thước chuẩn lịch kinh tế"
               title="Khôi phục kích thước chuẩn hiển thị đầy đủ (880x620)"
             >
               <svg
@@ -261,11 +247,13 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
             </button>
           )}
 
-          {/* Nút làm mới dữ liệu */}
+          {/* Nút làm mới dữ liệu (forceRefresh = true) */}
           <button
+            type="button"
             className={`ff-action-btn ${loading ? "spinning" : ""}`}
-            onClick={loadData}
-            title="Làm mới dữ liệu từ Forex Factory"
+            onClick={() => loadData(true)}
+            aria-label="Làm mới dữ liệu từ Forex Factory"
+            title="Làm mới dữ liệu từ Forex Factory (bỏ qua cache)"
           >
             <svg
               width="13"
@@ -284,20 +272,33 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
         </div>
       </div>
 
+      {/* CẢNH BÁO DỮ LIỆU CACHE CŨ KHI MẤT KẾT NỐI (P2-13) */}
+      {isStale && data.length > 0 && (
+        <div className="ff-stale-banner" role="status">
+          <span>
+            ⚠️ Đang hiển thị dữ liệu cache cũ lúc {formatUpdatedClock(payload.cachedAt)}
+            {payload.error ? ` (${payload.error})` : ""}
+          </span>
+          <button type="button" className="ff-retry-btn" onClick={() => loadData(true)}>
+            Tải lại
+          </button>
+        </div>
+      )}
+
       {/* THÂN BẢNG DỮ LIỆU */}
       <div className="ff-body" onWheel={(e) => e.stopPropagation()}>
-        {loading && (
+        {loading && data.length === 0 && (
           <div className="ff-status-box">
             <div className="ff-spinner"></div>
             <span>Đang đồng bộ dữ liệu sự kiện kinh tế mới nhất...</span>
           </div>
         )}
 
-        {error && (
+        {error && data.length === 0 && (
           <div className="ff-status-box ff-error-box">
             <span className="ff-error-icon">⚠️</span>
             <span>{error}</span>
-            <button className="ff-retry-btn" onClick={loadData}>
+            <button type="button" className="ff-retry-btn" onClick={() => loadData(true)}>
               Thử lại
             </button>
           </div>
@@ -310,7 +311,7 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
           </div>
         )}
 
-        {!loading && !error && grouped.length > 0 && (
+        {grouped.length > 0 && (
           <table className="ff-table">
             <thead>
               <tr>
@@ -324,8 +325,7 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
             </thead>
             <tbody>
               {grouped.map((group, gi) => (
-                <Fragment key={`group-${gi}`}>
-                  {/* Dải phân cách ngày (Day Ribbon Header) */}
+                <Fragment key={group.dateKey}>
                   <tr className="ff-day-header-row">
                     <td colSpan={6}>
                       <div className="ff-day-header-content">
@@ -340,12 +340,12 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
                     </td>
                   </tr>
 
-                  {/* Danh sách các sự kiện trong ngày */}
                   {group.events.map((ev, ei) => {
-                    const timeStr = formatTimeVi(ev.date);
-                    const isHigh = ev.impact.toLowerCase() === "high";
-                    const isMed = ev.impact.toLowerCase() === "medium";
-                    const isLow = ev.impact.toLowerCase() === "low";
+                    const timeStr = formatEventTime(ev);
+                    const imp = (ev.impact || "").toLowerCase();
+                    const isHigh = imp === "high";
+                    const isMed = imp === "medium";
+                    const isLow = imp === "low";
 
                     const impactClass = isHigh
                       ? "ff-impact-high"
@@ -361,19 +361,17 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
                       ? "TRUNG BÌNH"
                       : isLow
                       ? "THẤP"
-                      : "NGHỈ LỄ";
+                      : "KHÁC";
 
                     return (
                       <tr
-                        key={`${gi}-${ei}`}
+                        key={`${group.dateKey}-${ei}-${ev.country}-${ev.title}`}
                         className={`ff-row ${
                           gi % 2 === 0 ? "ff-row-even" : "ff-row-odd"
                         } ${isHigh ? "ff-row-high-impact" : ""}`}
                       >
                         <td className="ff-td-time">
-                          <span className="ff-time-text">
-                            {timeStr || "Cả ngày"}
-                          </span>
+                          <span className="ff-time-text">{timeStr}</span>
                         </td>
                         <td className="ff-td-ccy">
                           <span className={`ff-ccy-badge ff-ccy-${ev.country}`}>
@@ -418,22 +416,28 @@ export const ForexCalendar = ({ onResetWindowSize }: ForexCalendarProps) => {
         )}
       </div>
 
-      {/* THANH TRẠNG THÁI CUỐI BẢNG */}
+      {/* THANH TRẠNG THÁI CUỐI BẢNG — MINH BẠCH NGUỒN, THỜI ĐIỂM, MÚI GIỜ & STALE */}
       <div className="ff-footer">
         <div className="ff-footer-left">
-          <span className="ff-live-indicator">
-            <span className="ff-live-dot"></span> TRỰC TUYẾN
+          <span className={`ff-live-indicator ${isStale ? "stale" : ""}`}>
+            <span className="ff-live-dot"></span>{" "}
+            {isStale ? "DỮ LIỆU CŨ (CACHE)" : "ĐÃ ĐỒNG BỘ"}
           </span>
           <span className="ff-footer-divider">•</span>
-          <span>Hiển thị {filteredData.length} sự kiện</span>
+          <span>
+            {filteredData.length} sự kiện
+            {payload.droppedCount > 0 ? ` (bỏ qua ${payload.droppedCount} bản ghi lỗi)` : ""}
+          </span>
+          <span className="ff-footer-divider">•</span>
+          <span>Cập nhật: {formatUpdatedClock(updatedMs)}</span>
         </div>
         <div className="ff-footer-right">
           <span>
-            Múi giờ: <strong>GMT+7</strong>
+            Múi giờ: <strong>{tzLabel}</strong>
           </span>
           <span className="ff-footer-divider">•</span>
           <span>
-            Nguồn: <strong>ForexFactory.com</strong>
+            Nguồn: <strong>{payload.source}</strong>
           </span>
         </div>
       </div>
