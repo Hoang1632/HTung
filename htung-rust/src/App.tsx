@@ -1392,47 +1392,71 @@ function App() {
     };
   }, [isLoaded, currentUser, isDragging, isPanning, buildSnapshotPayload, flushSaveSnapshot]);
 
+  // Refs ổn định cho onCloseRequested để không bao giờ đăng ký trùng listener khi state thay đổi
+  const closeFlushContextRef = useRef({
+    isLoaded,
+    currentUser,
+    buildSnapshotPayload,
+    flushSaveSnapshot,
+  });
+  closeFlushContextRef.current = {
+    isLoaded,
+    currentUser,
+    buildSnapshotPayload,
+    flushSaveSnapshot,
+  };
+
   // Flush an toàn khi đóng ứng dụng (native Tauri close-request + browser beforeunload)
   useEffect(() => {
     const handleBeforeUnload = () => {
-      if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
-      const payload = latestPayloadRef.current ?? buildSnapshotPayload(false);
+      const ctx = closeFlushContextRef.current;
+      if (!ctx.isLoaded || loadedProfileRef.current !== ctx.currentUser || corruptGuardRef.current) return;
+      const payload = latestPayloadRef.current ?? ctx.buildSnapshotPayload(false);
       try {
-        localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(payload));
+        localStorage.setItem('cw_saved_workspace_' + ctx.currentUser, JSON.stringify(payload));
       } catch {}
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
 
+    let disposed = false;
     let unlistenClose: (() => void) | null = null;
     if (isTauriRuntime()) {
-      let closing = false;
+      let flushing = false;
       getCurrentWindow()
-        .onCloseRequested(async (event) => {
-          if (closing) return;
-          if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
-          event.preventDefault();
-          closing = true;
+        .onCloseRequested(async () => {
+          if (flushing) return;
+          const ctx = closeFlushContextRef.current;
+          if (!ctx.isLoaded || loadedProfileRef.current !== ctx.currentUser || corruptGuardRef.current) {
+            return;
+          }
+          flushing = true;
           try {
-            const payload = latestPayloadRef.current ?? buildSnapshotPayload(false);
+            const payload = latestPayloadRef.current ?? ctx.buildSnapshotPayload(false);
+            // Tauri v2 onCloseRequested tự đợi async handler rồi gọi destroy() khi không preventDefault()
             await Promise.race([
-              flushSaveSnapshot(currentUser, payload),
+              ctx.flushSaveSnapshot(ctx.currentUser, payload),
               new Promise((r) => setTimeout(r, 1500)),
             ]);
-          } finally {
-            await getCurrentWindow().close();
+          } catch {
+            // Best-effort flush before window destroy
           }
         })
         .then((fn) => {
-          unlistenClose = fn;
+          if (disposed) {
+            fn();
+          } else {
+            unlistenClose = fn;
+          }
         })
         .catch(() => {});
     }
 
     return () => {
+      disposed = true;
       window.removeEventListener('beforeunload', handleBeforeUnload);
       unlistenClose?.();
     };
-  }, [isLoaded, currentUser, buildSnapshotPayload, flushSaveSnapshot]);
+  }, []);
 
   const handleLogin = async (nextAccount: string) => {
     const targetAccount = nextAccount.trim() || 'default';
