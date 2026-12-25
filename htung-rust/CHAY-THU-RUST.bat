@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-title HTUNG Rust (Tauri v2) — Pre-Release Trial & QA Tests
+title HTUNG Rust (Tauri v2) — Pre-Release Trial & Strict QA Gate
 cd /d "%~dp0"
 
 echo ============================================================
-echo   HTUNG RUST (TAURI v2) - CHAY THU & KIEM THU TU DONG
+echo   HTUNG RUST (TAURI v2) - CHAY THU & KIEM THU NGHIEM NGAT
 echo ============================================================
 echo.
 
@@ -23,33 +23,47 @@ if errorlevel 1 (
 )
 
 if not exist "node_modules" (
-  echo [1/4] Dang cai dat npm packages...
-  call npm install
+  echo [1/5] Dang cai dat npm packages (npm ci)...
+  call npm ci
   if errorlevel 1 (
-    echo [LOI] npm install that bai.
+    echo [LOI] npm ci that bai. Dung quy trinh.
     pause
     exit /b 1
   )
 )
 
-echo [2/4] Chay bo test Contract & Migration (QA)...
-node --test tests\contract-ipc.test.mjs tests\storage-security.test.mjs tests\webview-hibernation.test.mjs tests\frontend-migration.test.mjs
+echo [2/5] Chay bo Unit & Contract Tests (Node)...
+call npm test
 if errorlevel 1 (
-  echo [CANH BAO] Co test chua pass. Kiem tra log o tren.
+  echo [LOI] Bo test Node that bai! Dung quy trinh (fail-fast).
   pause
+  exit /b 1
 )
 
-echo [3/4] Chay Rust unit tests (cargo test)...
+echo [3/5] Kiem tra build TypeScript + Vite...
+call npm run build
+if errorlevel 1 (
+  echo [LOI] Frontend build that bai! Dung quy trinh.
+  pause
+  exit /b 1
+)
+
+echo [4/5] Chay Rust unit tests (cargo test --locked)...
 pushd src-tauri
-cargo test
+cargo test --locked
 if errorlevel 1 (
   popd
-  echo [LOI] cargo test that bai.
+  echo [LOI] cargo test --locked that bai! Dung quy trinh.
   pause
   exit /b 1
 )
 popd
 
-echo [4/4] Khoi dong ban chay thu HTUNG Rust (Tauri Dev)...
+echo [5/5] Khoi dong ban chay thu HTUNG Rust (Tauri Dev)...
 call npm run tauri:dev
+if errorlevel 1 (
+  echo [LOI] tauri:dev thoat voi ma loi.
+  pause
+  exit /b 1
+)
 pause

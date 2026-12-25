@@ -3,7 +3,7 @@
  * Zero DOM/React dependencies — directly testable in Node and browser environments.
  */
 
-import { CanvasEngine, type Point, type Rect, type ViewportState } from '../canvas/CanvasEngine';
+import { CanvasEngine, type Point, type Rect, type ViewportState } from '../canvas/CanvasEngine.ts';
 
 export interface SafeInsets {
   top: number;

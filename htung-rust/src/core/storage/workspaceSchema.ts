@@ -3,9 +3,9 @@
  * Pure TypeScript module — directly unit-tested without React/DOM dependencies.
  */
 
-import type { WorkspaceData, WorkspaceWindow } from '../bridge/tauriBridge';
-import { CanvasEngine } from '../canvas/CanvasEngine';
-import { isBlockedNoiseUrl } from '../window/windowPlacement';
+import type { WorkspaceData, WorkspaceWindow } from '../bridge/tauriBridge.ts';
+import { CanvasEngine } from '../canvas/CanvasEngine.ts';
+import { isBlockedNoiseUrl } from '../window/windowPlacement.ts';
 
 export const WORKSPACE_SCHEMA_VERSION = 2;
 

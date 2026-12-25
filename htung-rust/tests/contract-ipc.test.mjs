@@ -108,21 +108,24 @@ test('QA-01..QA-09 REGRESSION: Backend security, hibernation, cache & validation
   assert.match(webviewMgrRs, /target_url\.scheme\(\)\s*!=\s*"http"\s*&&\s*target_url\.scheme\(\)\s*!=\s*"https"/);
 
   // QA-02: reuse branch navigates & on_navigation updates last_url
-  assert.match(webviewMgrRs, /existing\.navigate\(parsed\.clone\(\)\)/);
+  assert.match(webviewMgrRs, /existing\s*\.\s*navigate\(/);
   assert.match(webviewMgrRs, /record_navigated_url/);
 
   // QA-03: webview_unfreeze returns ok: url.is_some() and supports fallback_url
   assert.match(commandsRs, /ok:\s*url\.is_some\(\)/);
   assert.match(webviewMgrRs, /else if let Some\(fb\) = fallback_url/);
 
-  // QA-05: clean_memory clears non-auth WebView2 disk cache dirs without touching cookies
-  assert.match(memoryRs, /clear_webview2_disk_caches/);
-  assert.match(memoryRs, /"Cache"/);
-  assert.match(memoryRs, /"GPUCache"/);
+  // P1-09: memory.rs reaps dormant frozen webviews safely without deleting live disk caches or auth stores
+  assert.equal(/clear_webview2_disk_caches/.test(memoryRs), false, 'Must NOT delete live WebView2 disk caches while running');
+  assert.match(memoryRs, /reap_frozen_webviews/);
+  assert.match(memoryRs, /PROTECTED_AUTH_SUBPATHS/);
   assert.equal(/remove_.*Cookies/i.test(memoryRs), false, 'Must NEVER delete Cookies');
 
-  // QA-06: forex.rs checks data.is_array() before caching
-  assert.match(forexRs, /Ok\(data\)\s+if\s+data\.is_array\(\)/);
+  // P2-13: forex.rs validates array payload with sanitize_raw_events, single-flight lock & stale metadata
+  assert.match(forexRs, /pub fn sanitize_raw_events/);
+  assert.match(forexRs, /fetch_lock:\s*Mutex/);
+  assert.match(forexRs, /"stale"/);
+  assert.match(forexRs, /"cachedAt"/);
 
   // QA-07 & QA-08: finite bounds check, zoom clamp, delta epsilon & meta.zoom_factor update
   assert.match(webviewMgrRs, /fn validate_bounds/);
@@ -132,8 +135,10 @@ test('QA-01..QA-09 REGRESSION: Backend security, hibernation, cache & validation
   // QA-09: action match runs before app.get_webview lookup
   const actionFn = webviewMgrRs.match(/pub fn action\([\s\S]*?\n    \}/);
   assert.ok(actionFn, 'Could not find action() in webview_mgr.rs');
+  const matchIdx = actionFn[0].indexOf('match action');
+  const lookupIdx = actionFn[0].search(/app\s*\.\s*get_webview/);
   assert.ok(
-    actionFn[0].indexOf('match action') < actionFn[0].indexOf('app.get_webview'),
+    matchIdx >= 0 && lookupIdx >= 0 && matchIdx < lookupIdx,
     'action() must validate action string BEFORE webview lookup'
   );
 });
@@ -148,10 +153,21 @@ test('CONTRACT 3.3: open_external enforces http/https scheme allowlist', () => {
   assert.match(commandsRs, /parsed\.scheme\(\)\s*!=\s*"http"\s*&&\s*parsed\.scheme\(\)\s*!=\s*"https"/);
 });
 
-test('SECURITY: capabilities/default.json scopes permissions strictly to main window (not child webviews)', () => {
-  assert.deepEqual(capabilityConf.windows, ['main']);
+test('SECURITY (P1-10): capabilities/default.json scopes permissions strictly to main webview only & tauri.conf.json sets strict CSP', () => {
+  assert.deepEqual(capabilityConf.webviews, ['main']);
+  assert.equal(capabilityConf.windows, undefined, 'Must scope by webviews:["main"], not windows:["main"]');
   assert.ok(capabilityConf.permissions.includes('core:default'));
+  assert.ok(capabilityConf.permissions.includes('core:window:allow-close'));
   assert.ok(capabilityConf.permissions.includes('opener:default'));
+
+  const csp = tauriConf.app?.security?.csp;
+  assert.equal(typeof csp, 'string', 'CSP must be a strict policy string, never null');
+  assert.ok(csp.includes("default-src 'self'"), 'CSP must restrict default-src to self');
+  assert.equal(csp.includes('unsafe-eval'), false, 'CSP must never allow unsafe-eval');
+
+  // All 12 commands must verify trusted main webview caller in Rust
+  const callerCheckCount = (commandsRs.match(/ensure_trusted_caller\(&webview\)\?/g) || []).length;
+  assert.equal(callerCheckCount, CONTRACT_COMMANDS.length, 'Every IPC command must call ensure_trusted_caller(&webview)?');
 });
 
 test('PHASE 4 BUILD: Cargo.toml has release size-optimization flags (opt-level=z, lto, strip, codegen-units=1, panic=abort)', () => {
@@ -176,10 +192,19 @@ test('PHASE 4 BUNDLE: tauri.conf.json configures NSIS target and valid existing 
   }
 });
 
-test('STORAGE: storage.rs implements 64-char sanitization, atomic .tmp/.bak/.json, and crash.log', () => {
-  assert.match(storageRs, /\.take\(64\)/);
+test('STORAGE (P1-07): storage.rs implements collision-free hashed profile IDs, per-profile mutex, atomic ReplaceFileW & crash.log', () => {
+  assert.match(storageRs, /fnv1a_64/);
+  assert.match(storageRs, /lock_for_profile/);
+  assert.match(storageRs, /ReplaceFileW/);
   assert.match(storageRs, /workspace-database-\{safe_id\}\.json/);
   assert.match(storageRs, /workspace-database-\{safe_id\}\.bak/);
-  assert.match(storageRs, /workspace-database-\{safe_id\}\.tmp/);
   assert.match(storageRs, /crash\.log/);
+});
+
+test('GEOMETRY REGRESSION (P0-03): App.css never animates transform on .workspace-window-rnd', () => {
+  const appCss = read(path.join(ROOT, 'src', 'App.css'));
+  const rndRule = appCss.match(/\.workspace-window-rnd\.(eject-ready|inject-ready)[^{]*\{[^}]*\}/g) || [];
+  for (const block of rndRule) {
+    assert.equal(/animation\s*:/.test(block), false, 'Must NOT attach transform animation directly to .workspace-window-rnd');
+  }
 });

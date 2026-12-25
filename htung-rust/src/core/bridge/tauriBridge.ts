@@ -53,6 +53,17 @@ export interface CalendarEvent {
   impact: string;
   forecast: string;
   previous: string;
+  allDay?: boolean;
+}
+
+export interface ForexCalendarResponse {
+  events: CalendarEvent[];
+  fetchedAt: number | null;
+  cachedAt: number | null;
+  stale: boolean;
+  source: string;
+  droppedCount?: number;
+  error?: string;
 }
 
 export interface CleanMemoryResult {
@@ -142,9 +153,14 @@ export async function saveWorkspace(
 // 2. Forex Calendar Command
 // ============================================================================
 
-export async function fetchForexCalendar(): Promise<CalendarEvent[] | { error: string }> {
+export async function fetchForexCalendar(
+  forceRefresh = false
+): Promise<ForexCalendarResponse | CalendarEvent[] | { error: string }> {
   if (isTauriRuntime()) {
-    return invoke<CalendarEvent[] | { error: string }>('fetch_forex_calendar');
+    return invoke<ForexCalendarResponse | CalendarEvent[] | { error: string }>(
+      'fetch_forex_calendar',
+      { forceRefresh }
+    );
   }
   // Browser fallback when running Vite dev outside Tauri
   const res = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json');

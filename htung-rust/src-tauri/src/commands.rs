@@ -89,9 +89,10 @@ pub fn save_workspace(
 pub async fn fetch_forex_calendar(
     webview: Webview,
     forex: State<'_, ForexCacheState>,
+    force_refresh: Option<bool>,
 ) -> Result<Value, String> {
     ensure_trusted_caller(&webview)?;
-    Ok(forex.fetch_calendar().await)
+    Ok(forex.fetch_calendar(force_refresh.unwrap_or(false)).await)
 }
 
 #[tauri::command]
