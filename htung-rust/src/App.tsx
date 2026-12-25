@@ -6,7 +6,14 @@ import bgBlackholeImg from './assets/bg-blackhole.jpg';
 import { WorkspaceWindowView, type WorkspaceWindow } from './components/window/WorkspaceWindowView';
 import { MusicPlayer } from './components/music/MusicPlayer';
 import { SettingsModal } from './components/settings/SettingsModal';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCanvasEngine } from './core/canvas/useCanvasEngine';
+import {
+  WORKSPACE_SCHEMA_VERSION,
+  createFreshProfileDefaults,
+  pickNewestValidWorkspace,
+  type VersionedWorkspaceData,
+} from './core/storage/workspaceSchema';
 import {
   computeFitViewport,
   computeFocusWindowViewport,
@@ -22,7 +29,6 @@ import {
   isTauriRuntime,
   loadWorkspace,
   saveWorkspace,
-  type WorkspaceData,
 } from './core/bridge/tauriBridge';
 
 const INITIAL_WINDOWS: WorkspaceWindow[] = [
@@ -43,6 +49,13 @@ function App() {
   const [isWindowManagerOpen, setIsWindowManagerOpen] = useState(false);
   const [dockToast, setDockToast] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
   const [windowStatuses, setWindowStatuses] = useState<Record<string, { status: string; error?: string }>>({});
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving' | 'error' | 'corrupt'>('saved');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const revisionRef = useRef<number>(0);
+  const corruptGuardRef = useRef<boolean>(false);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const latestPayloadRef = useRef<VersionedWorkspaceData | null>(null);
+  const loadedProfileRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, kind: 'error' | 'info' = 'error') => {
@@ -1105,8 +1118,15 @@ function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isSettingsOpen) return;
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (isSettingsOpen || isWindowManagerOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
       if (!isWorkspaceFocused) return;
 
       const PAN_STEP = 50;
@@ -1130,118 +1150,135 @@ function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [zoomInKey, zoomOutKey, panUpKey, panDownKey, panLeftKey, panRightKey, isWorkspaceFocused, isSettingsOpen, zoomIn, zoomOut, panBy]);
 
-  // Helper giải nén và nạp dữ liệu workspace
-  const applyWorkspaceData = useCallback((data: any) => {
-    if (!data) return false;
-    if (data.windows && Array.isArray(data.windows) && data.windows.length > 0) {
-      const cleanedWindows = data.windows.map((w: WorkspaceWindow) => {
-        if (w.url && w.url.includes('auth.privy.io') && w.url.includes('embedded-wallets')) {
-          return { ...w, url: 'https://velo.xyz/chart', isFrozen: false };
+  // Helper áp dụng trọn vẹn snapshot đã chuẩn hóa (không sót field từ hồ sơ cũ - P1-06)
+  const applyNormalizedWorkspace = useCallback(
+    (normalized: VersionedWorkspaceData) => {
+      setWindows(normalized.windows);
+      setZoom(normalized.zoom);
+      setPan(normalized.pan);
+      setBgUrl(normalized.bgUrl);
+      setToolbarColor(normalized.toolbarColor);
+      setBgDim(normalized.bgDim);
+      setBgSize(normalized.bgSize);
+      setEcoMode(normalized.ecoMode);
+      setZoomInKey(normalized.zoomInKey);
+      setZoomOutKey(normalized.zoomOutKey);
+      setPanUpKey(normalized.panUpKey);
+      setPanDownKey(normalized.panDownKey);
+      setPanLeftKey(normalized.panLeftKey);
+      setPanRightKey(normalized.panRightKey);
+      setMusicPos(normalized.musicPos);
+      setMusicSize(normalized.musicSize);
+      setIsMusicWindowOpen(normalized.isMusicWindowOpen);
+      setBubbleGroup(
+        normalized.bubbleGroup ?? {
+          isActive: false,
+          layout: '3x2',
+          windowIds: [],
         }
-        if (w.url && w.url.includes('accounts.google.com/v3/signin/rejected')) {
-          return { ...w, url: 'https://www.coinglass.com', isFrozen: false };
-        }
-        if (w.url && w.url.includes('contacts.google.com/widget')) {
-          return { ...w, url: 'https://docs.google.com/spreadsheets', isFrozen: false };
-        }
-        return w;
-      });
-      setWindows(cleanedWindows);
-    }
-    if (data.zoom !== undefined) setZoom(data.zoom);
-    if (data.pan) setPan(data.pan);
-    if (data.bgUrl) setBgUrl(data.bgUrl);
-    if (data.toolbarColor) setToolbarColor(data.toolbarColor);
-    if (data.bgDim !== undefined) setBgDim(data.bgDim);
-    if (data.bgSize) setBgSize(data.bgSize);
-    if (data.ecoMode !== undefined) setEcoMode(data.ecoMode);
-    if (data.zoomInKey) setZoomInKey(data.zoomInKey);
-    if (data.zoomOutKey) setZoomOutKey(data.zoomOutKey);
-    if (data.panUpKey) setPanUpKey(data.panUpKey);
-    if (data.panDownKey) setPanDownKey(data.panDownKey);
-    if (data.panLeftKey) setPanLeftKey(data.panLeftKey);
-    if (data.panRightKey) setPanRightKey(data.panRightKey);
-    if (data.musicPos) setMusicPos(data.musicPos);
-    if (data.musicSize) setMusicSize(data.musicSize);
-    if (data.isMusicWindowOpen !== undefined) setIsMusicWindowOpen(data.isMusicWindowOpen);
-    if (data.bubbleGroup) setBubbleGroup(data.bubbleGroup);
-    return true;
-  }, [setPan, setZoom]);
+      );
+      revisionRef.current = normalized.revision ?? 0;
+    },
+    [setPan, setZoom]
+  );
 
-  // Hệ thống Tauri Rust Database + LocalStorage Kép: Kết nối trực tiếp với Rust Backend & Bộ nhớ dự phòng
+  // Nạp dữ liệu hồ sơ cục bộ + đối chiếu revision mới nhất giữa Rust DB và LocalStorage (P1-06)
   useEffect(() => {
     let isMounted = true;
     const hasBackend = isTauriRuntime();
+    corruptGuardRef.current = false;
+    loadedProfileRef.current = null;
 
-    const loadFallbackLocalStorage = () => {
+    const readLocalRaw = (): unknown => {
       try {
         const saved = localStorage.getItem('cw_saved_workspace_' + currentUser);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          return applyWorkspaceData(parsed);
-        }
-      } catch (err) {
-        console.warn('Lỗi đọc fallback localStorage:', err);
+        if (!saved) return null;
+        return JSON.parse(saved);
+      } catch {
+        return '__CORRUPT_LOCAL_JSON__';
       }
-      return false;
+    };
+
+    const finishWithReconcile = (dbRaw: unknown, dbFailed: boolean) => {
+      if (!isMounted) return;
+      const defaults = {
+        bgUrl: bgBlackholeImg,
+        screenWidth: window.innerWidth,
+        screenHeight: window.innerHeight,
+      };
+      const localRaw = readLocalRaw();
+      const result = pickNewestValidWorkspace(dbRaw, localRaw, defaults);
+
+      if (result.status === 'ok') {
+        applyNormalizedWorkspace(result.data);
+        setSaveStatus(dbFailed ? 'dirty' : 'saved');
+        setSaveError(dbFailed ? 'Không đọc được DB cục bộ, đã phục hồi từ bản dự phòng.' : null);
+      } else if (result.status === 'corrupt') {
+        // Không tự ý ghi đè dữ liệu hỏng bằng preset mặc định!
+        corruptGuardRef.current = true;
+        applyNormalizedWorkspace(createFreshProfileDefaults(defaults));
+        setSaveStatus('corrupt');
+        setSaveError(result.error);
+        showToast(`Hồ sơ "${currentUser}" có dữ liệu bị hỏng; đã tạm dừng ghi đè để bảo vệ tệp gốc.`, 'error');
+      } else {
+        // Hồ sơ hoàn toàn mới chưa từng lưu
+        if (currentUser === 'default') {
+          const fresh = createFreshProfileDefaults(defaults);
+          const fitted = computeFitViewport({
+            targetWindows: INITIAL_WINDOWS,
+            screenSize: { width: window.innerWidth, height: window.innerHeight },
+            safeInsets: DEFAULT_SAFE_INSETS,
+            bubbleHeaderAllowance: 42,
+          });
+          applyNormalizedWorkspace({
+            ...fresh,
+            windows: INITIAL_WINDOWS,
+            zoom: fitted.zoom,
+            pan: fitted.pan,
+            bubbleGroup: {
+              isActive: true,
+              layout: '3x2',
+              windowIds: INITIAL_WINDOWS.map((w) => w.id),
+            },
+          });
+        } else {
+          // Hồ sơ cục bộ mới khác 'default': khởi tạo sạch 100%, không rò rỉ dữ liệu từ hồ sơ trước
+          applyNormalizedWorkspace(createFreshProfileDefaults(defaults));
+        }
+        setSaveStatus('saved');
+        setSaveError(null);
+      }
+
+      loadedProfileRef.current = currentUser;
+      setIsLoaded(true);
     };
 
     if (hasBackend) {
       loadWorkspace(currentUser)
-        .then((dbData) => {
-          if (!isMounted) return;
-          const applied = applyWorkspaceData(dbData);
-          if (!applied) {
-            const fallbackApplied = loadFallbackLocalStorage();
-            if (!fallbackApplied) {
-              setWindows(INITIAL_WINDOWS);
-              const fitZoom = Number(
-                Math.min(0.85, Math.max(0.42, (window.innerWidth - 110) / 2600)).toFixed(2)
-              );
-              setZoom(fitZoom);
-              setBgUrl(bgBlackholeImg);
-              setPan({
-                x: Math.round(window.innerWidth / 2 - 10416 * fitZoom),
-                y: Math.round(window.innerHeight / 2 - 9998 * fitZoom + 18),
-              });
-              setEcoMode(false);
-            }
-          }
-          setIsLoaded(true);
-        })
+        .then((dbData) => finishWithReconcile(dbData, false))
         .catch((e: unknown) => {
-          if (!isMounted) return;
-          console.error('Lỗi đọc Backend Database, thử fallback sang localStorage:', e);
-          const fallbackApplied = loadFallbackLocalStorage();
-          if (!fallbackApplied) {
-            setWindows(INITIAL_WINDOWS);
-            setZoom(1);
-            setBgUrl(bgBlackholeImg);
-            setPan({ x: window.innerWidth / 2 - 10400, y: window.innerHeight / 2 - 10200 });
-            setEcoMode(false);
-          }
-          setIsLoaded(true);
+          console.error('Lỗi đọc Backend Database, đối chiếu sang localStorage:', e);
+          finishWithReconcile(null, true);
         });
     } else {
-      const fallbackApplied = loadFallbackLocalStorage();
-      if (!fallbackApplied) {
-        setPan({ x: window.innerWidth / 2 - 10400, y: window.innerHeight / 2 - 10200 });
-      }
-      queueMicrotask(() => {
-        if (!isMounted) return;
-        setIsLoaded(true);
-      });
+      queueMicrotask(() => finishWithReconcile(null, false));
     }
 
     return () => {
       isMounted = false;
     };
-  }, [currentUser, applyWorkspaceData, setPan, setZoom]);
+  }, [currentUser, applyNormalizedWorkspace, showToast]);
 
-  // Tự động đồng bộ lên Database & LocalStorage Kép khi có bất kỳ thay đổi nào (Debounce 400ms + Flush on Exit)
-  useEffect(() => {
-    if (isLoaded) {
-      const getPayloadData = (): WorkspaceData => ({
+  // Helper xây dựng payload kèm schemaVersion + revision + updatedAt
+  const buildSnapshotPayload = useCallback(
+    (bumpRevision: boolean): VersionedWorkspaceData => {
+      if (bumpRevision) {
+        revisionRef.current += 1;
+      }
+      return {
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        revision: revisionRef.current,
+        updatedAt: Date.now(),
         windows,
         zoom,
         pan,
@@ -1260,68 +1297,162 @@ function App() {
         musicSize,
         isMusicWindowOpen,
         bubbleGroup,
-      });
+      };
+    },
+    [
+      windows,
+      zoom,
+      pan,
+      bgUrl,
+      toolbarColor,
+      bgDim,
+      bgSize,
+      ecoMode,
+      zoomInKey,
+      zoomOutKey,
+      panUpKey,
+      panDownKey,
+      panLeftKey,
+      panRightKey,
+      musicPos,
+      musicSize,
+      isMusicWindowOpen,
+      bubbleGroup,
+    ]
+  );
 
-      // 1. Lưu tức thì (Synchronous) vào LocalStorage dự phòng để không bao giờ bị mất vị trí
+  // Hàng đợi ghi tuần tự per-profile có retry giới hạn & ack thật (P1-06)
+  const flushSaveSnapshot = useCallback(
+    (profileId: string, payload: VersionedWorkspaceData): Promise<void> => {
+      if (corruptGuardRef.current) return Promise.resolve();
+
       try {
-        localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(getPayloadData()));
+        localStorage.setItem('cw_saved_workspace_' + profileId, JSON.stringify(payload));
       } catch (err) {
         console.warn('Lỗi ghi localStorage:', err);
       }
 
-      // 2. Gửi Tauri IPC bất đồng bộ (Debounced 400ms) xuống Rust Database Engine
-      const timer = setTimeout(() => {
-        if (isTauriRuntime()) {
-          saveWorkspace(currentUser, getPayloadData()).catch((err) => {
-            console.warn('Lỗi lưu workspace xuống Rust backend:', err);
-          });
+      if (!isTauriRuntime()) {
+        setSaveStatus('saved');
+        setSaveError(null);
+        return Promise.resolve();
+      }
+
+      setSaveStatus('saving');
+      const task = saveQueueRef.current.then(async () => {
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const ack = await saveWorkspace(profileId, payload);
+            if (ack?.ok) {
+              setSaveStatus('saved');
+              setSaveError(null);
+              return;
+            }
+            lastErr = new Error('Backend không xác nhận lưu (ok=false)');
+          } catch (err) {
+            lastErr = err;
+          }
         }
-      }, 400);
+        setSaveStatus('error');
+        setSaveError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+      });
+      saveQueueRef.current = task.catch(() => {});
+      return task;
+    },
+    []
+  );
 
-      const handleBeforeUnload = () => {
-        const payload = getPayloadData();
-        try {
-          localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(payload));
-        } catch {}
-        if (isTauriRuntime()) {
-          saveWorkspace(currentUser, payload).catch(() => {});
-        }
-      };
-
-      window.addEventListener('beforeunload', handleBeforeUnload);
-
-      return () => {
-        clearTimeout(timer);
-        window.removeEventListener('beforeunload', handleBeforeUnload);
-      };
+  // Tự động lưu có điều tiết: KHÔNG ghi localStorage/IPC mỗi pixel khi đang kéo/pan (P1-09)
+  useEffect(() => {
+    if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
+    if (isDragging || isPanning) {
+      setSaveStatus('dirty');
+      return;
     }
-  }, [
-    windows,
-    zoom,
-    pan,
-    bgUrl,
-    toolbarColor,
-    bgDim,
-    bgSize,
-    ecoMode,
-    zoomInKey,
-    zoomOutKey,
-    panUpKey,
-    panDownKey,
-    panLeftKey,
-    panRightKey,
-    musicPos,
-    musicSize,
-    isMusicWindowOpen,
-    bubbleGroup,
-    isLoaded,
-    currentUser,
-  ]);
 
-  const handleLogin = (account: string) => {
-    localStorage.setItem('cw_user', account);
+    const snapshot = buildSnapshotPayload(true);
+    latestPayloadRef.current = snapshot;
+    setSaveStatus('dirty');
+
+    const timer = window.setTimeout(() => {
+      flushSaveSnapshot(currentUser, snapshot);
+    }, 400);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isLoaded, currentUser, isDragging, isPanning, buildSnapshotPayload, flushSaveSnapshot]);
+
+  // Flush an toàn khi đóng ứng dụng (native Tauri close-request + browser beforeunload)
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
+      const payload = latestPayloadRef.current ?? buildSnapshotPayload(false);
+      try {
+        localStorage.setItem('cw_saved_workspace_' + currentUser, JSON.stringify(payload));
+      } catch {}
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    let unlistenClose: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      let closing = false;
+      getCurrentWindow()
+        .onCloseRequested(async (event) => {
+          if (closing) return;
+          if (!isLoaded || loadedProfileRef.current !== currentUser || corruptGuardRef.current) return;
+          event.preventDefault();
+          closing = true;
+          try {
+            const payload = latestPayloadRef.current ?? buildSnapshotPayload(false);
+            await Promise.race([
+              flushSaveSnapshot(currentUser, payload),
+              new Promise((r) => setTimeout(r, 1500)),
+            ]);
+          } finally {
+            await getCurrentWindow().close();
+          }
+        })
+        .then((fn) => {
+          unlistenClose = fn;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      unlistenClose?.();
+    };
+  }, [isLoaded, currentUser, buildSnapshotPayload, flushSaveSnapshot]);
+
+  const handleLogin = async (nextAccount: string) => {
+    const targetAccount = nextAccount.trim() || 'default';
+    if (targetAccount === currentUser) return;
+
+    // Flush hồ sơ đang mở TRƯỚC khi chuyển sang hồ sơ mới (P1-06)
+    if (isLoaded && loadedProfileRef.current === currentUser && !corruptGuardRef.current) {
+      const payload = latestPayloadRef.current ?? buildSnapshotPayload(false);
+      await flushSaveSnapshot(currentUser, payload);
+    }
+
+    // Dọn sạch trạng thái tạm thời để không rò rỉ sang hồ sơ mới
+    cancelHoldTimer();
+    setEjectReadyWinId(null);
+    setInjectReadyWinId(null);
+    setDraggingWinId(null);
+    setSwapTargetId(null);
+    swapTargetIdRef.current = null;
+    setIsWindowManagerOpen(false);
+    setPlaylist([]);
+    setCurrentTrackIndex(-1);
+    setIsMusicPlaying(false);
+    setWindowStatuses({});
+    latestPayloadRef.current = null;
+
+    localStorage.setItem('cw_user', targetAccount);
     setIsLoaded(false);
-    setCurrentUser(account);
+    setCurrentUser(targetAccount);
   };
 
   if (!isLoaded) {
@@ -1677,6 +1808,8 @@ function App() {
         setActiveTab={setActiveTab}
         currentUser={currentUser}
         onLogin={handleLogin}
+        saveStatus={saveStatus}
+        saveError={saveError}
         bgUrl={bgUrl}
         setBgUrl={setBgUrl}
         bgDim={bgDim}

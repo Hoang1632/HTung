@@ -19,6 +19,9 @@ export interface WorkspaceWindow {
 }
 
 export interface WorkspaceData {
+  schemaVersion?: number;
+  revision?: number;
+  updatedAt?: number;
   windows: WorkspaceWindow[];
   zoom: number;
   pan: { x: number; y: number };

@@ -25,7 +25,7 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 webview2-com = "0.39"
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
 
 # On Linux/macOS, use rustls-tls to avoid OpenSSL system dependency
 [target.'cfg(not(windows))'.dependencies]
