@@ -134,7 +134,7 @@ pub fn open_external(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn webview_spawn(
+pub async fn webview_spawn(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
@@ -148,7 +148,13 @@ pub fn webview_spawn(
     z_order: Option<i32>,
 ) -> Result<SpawnResponse, String> {
     ensure_trusted_caller(&webview)?;
-    let generation = wv_mgr.spawn(&app, &id, &url, x, y, width, height, zoom_factor, z_order)?;
+    let mgr = Arc::clone(&wv_mgr);
+    let id_clone = id.clone();
+    let generation = tokio::task::spawn_blocking(move || {
+        mgr.spawn(&app, &id_clone, &url, x, y, width, height, zoom_factor, z_order)
+    })
+    .await
+    .map_err(|e| format!("webview_spawn task join error: {e}"))??;
     Ok(SpawnResponse {
         ok: true,
         id,
@@ -158,7 +164,7 @@ pub fn webview_spawn(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn webview_set_bounds(
+pub async fn webview_set_bounds(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
@@ -173,23 +179,28 @@ pub fn webview_set_bounds(
     suspend_when_hidden: Option<bool>,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
-    wv_mgr.set_bounds(
-        &app,
-        &id,
-        x,
-        y,
-        width,
-        height,
-        visible,
-        zoom_factor,
-        z_order,
-        suspend_when_hidden,
-    )?;
+    let mgr = Arc::clone(&wv_mgr);
+    tokio::task::spawn_blocking(move || {
+        mgr.set_bounds(
+            &app,
+            &id,
+            x,
+            y,
+            width,
+            height,
+            visible,
+            zoom_factor,
+            z_order,
+            suspend_when_hidden,
+        )
+    })
+    .await
+    .map_err(|e| format!("webview_set_bounds task join error: {e}"))??;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
-pub fn webview_navigate(
+pub async fn webview_navigate(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
@@ -197,12 +208,15 @@ pub fn webview_navigate(
     url: String,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
-    wv_mgr.navigate(&app, &id, &url)?;
+    let mgr = Arc::clone(&wv_mgr);
+    tokio::task::spawn_blocking(move || mgr.navigate(&app, &id, &url))
+        .await
+        .map_err(|e| format!("webview_navigate task join error: {e}"))??;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
-pub fn webview_action(
+pub async fn webview_action(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
@@ -210,25 +224,31 @@ pub fn webview_action(
     action: String,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
-    wv_mgr.action(&app, &id, &action)?;
+    let mgr = Arc::clone(&wv_mgr);
+    tokio::task::spawn_blocking(move || mgr.action(&app, &id, &action))
+        .await
+        .map_err(|e| format!("webview_action task join error: {e}"))??;
     Ok(OkResponse { ok: true })
 }
 
 #[tauri::command]
-pub fn webview_freeze(
+pub async fn webview_freeze(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
 ) -> Result<FreezeResponse, String> {
     ensure_trusted_caller(&webview)?;
-    let last_url = wv_mgr.freeze(&app, &id)?;
+    let mgr = Arc::clone(&wv_mgr);
+    let last_url = tokio::task::spawn_blocking(move || mgr.freeze(&app, &id))
+        .await
+        .map_err(|e| format!("webview_freeze task join error: {e}"))??;
     Ok(FreezeResponse { ok: true, last_url })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn webview_unfreeze(
+pub async fn webview_unfreeze(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
@@ -242,17 +262,22 @@ pub fn webview_unfreeze(
     z_order: Option<i32>,
 ) -> Result<UnfreezeResponse, String> {
     ensure_trusted_caller(&webview)?;
-    let url = wv_mgr.unfreeze(
-        &app,
-        &id,
-        x,
-        y,
-        width,
-        height,
-        zoom_factor,
-        fallback_url.as_deref(),
-        z_order,
-    )?;
+    let mgr = Arc::clone(&wv_mgr);
+    let url = tokio::task::spawn_blocking(move || {
+        mgr.unfreeze(
+            &app,
+            &id,
+            x,
+            y,
+            width,
+            height,
+            zoom_factor,
+            fallback_url.as_deref(),
+            z_order,
+        )
+    })
+    .await
+    .map_err(|e| format!("webview_unfreeze task join error: {e}"))??;
     Ok(UnfreezeResponse {
         ok: url.is_some(),
         url,
@@ -260,13 +285,16 @@ pub fn webview_unfreeze(
 }
 
 #[tauri::command]
-pub fn webview_close(
+pub async fn webview_close(
     webview: Webview,
     app: AppHandle,
     wv_mgr: State<'_, Arc<WebviewManager>>,
     id: String,
 ) -> Result<OkResponse, String> {
     ensure_trusted_caller(&webview)?;
-    wv_mgr.close(&app, &id)?;
+    let mgr = Arc::clone(&wv_mgr);
+    tokio::task::spawn_blocking(move || mgr.close(&app, &id))
+        .await
+        .map_err(|e| format!("webview_close task join error: {e}"))??;
     Ok(OkResponse { ok: true })
 }

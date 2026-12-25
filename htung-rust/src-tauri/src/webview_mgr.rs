@@ -132,33 +132,78 @@ fn apply_webview_hwnd_zorder_relative(
 }
 
 #[cfg(windows)]
-fn query_webview_nav_caps(wv: &tauri::Webview) -> (Option<bool>, Option<bool>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = wv.with_webview(move |platform_wv| unsafe {
-        let mut back = None;
-        let mut fwd = None;
-        if let Ok(core) = platform_wv.controller().CoreWebView2() {
-            let mut b = windows_sys::Win32::Foundation::FALSE;
-            if core.CanGoBack(&mut *(std::ptr::addr_of_mut!(b) as *mut _)).is_ok() {
-                back = Some(b != 0);
+fn emit_navigated_with_caps(
+    app: &AppHandle,
+    wv_label: &str,
+    id: String,
+    url: String,
+    generation: u64,
+) {
+    let app_clone = app.clone();
+    if let Some(wv) = app.get_webview(wv_label) {
+        let id_c = id.clone();
+        let url_c = url.clone();
+        let dispatch_res = wv.with_webview(move |platform_wv| unsafe {
+            let mut back = None;
+            let mut fwd = None;
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                let mut b = windows_sys::Win32::Foundation::FALSE;
+                if core.CanGoBack(&mut *(std::ptr::addr_of_mut!(b) as *mut _)).is_ok() {
+                    back = Some(b != 0);
+                }
+                let mut f = windows_sys::Win32::Foundation::FALSE;
+                if core
+                    .CanGoForward(&mut *(std::ptr::addr_of_mut!(f) as *mut _))
+                    .is_ok()
+                {
+                    fwd = Some(f != 0);
+                }
             }
-            let mut f = windows_sys::Win32::Foundation::FALSE;
-            if core
-                .CanGoForward(&mut *(std::ptr::addr_of_mut!(f) as *mut _))
-                .is_ok()
-            {
-                fwd = Some(f != 0);
-            }
+            let _ = app_clone.emit(
+                "webview:navigated",
+                WebviewNavigatedEvent {
+                    id: id_c,
+                    url: url_c,
+                    can_go_back: back,
+                    can_go_forward: fwd,
+                    generation,
+                },
+            );
+        });
+        if dispatch_res.is_ok() {
+            return;
         }
-        let _ = tx.send((back, fwd));
-    });
-    rx.recv_timeout(std::time::Duration::from_millis(60))
-        .unwrap_or((None, None))
+    }
+    let _ = app.emit(
+        "webview:navigated",
+        WebviewNavigatedEvent {
+            id,
+            url,
+            can_go_back: None,
+            can_go_forward: None,
+            generation,
+        },
+    );
 }
 
 #[cfg(not(windows))]
-fn query_webview_nav_caps(_wv: &tauri::Webview) -> (Option<bool>, Option<bool>) {
-    (None, None)
+fn emit_navigated_with_caps(
+    app: &AppHandle,
+    _wv_label: &str,
+    id: String,
+    url: String,
+    generation: u64,
+) {
+    let _ = app.emit(
+        "webview:navigated",
+        WebviewNavigatedEvent {
+            id,
+            url,
+            can_go_back: None,
+            can_go_forward: None,
+            generation,
+        },
+    );
 }
 
 #[cfg(windows)]
@@ -490,20 +535,7 @@ impl WebviewManager {
                 if let Some(mgr) = nav_app.try_state::<Arc<WebviewManager>>() {
                     mgr.record_navigated_url(&nav_id, my_gen, s);
                 }
-                let (can_back, can_fwd) = nav_app
-                    .get_webview(&nav_label)
-                    .map(|wv| query_webview_nav_caps(&wv))
-                    .unwrap_or((None, None));
-                let _ = nav_app.emit(
-                    "webview:navigated",
-                    WebviewNavigatedEvent {
-                        id: nav_id.clone(),
-                        url: s.to_string(),
-                        can_go_back: can_back,
-                        can_go_forward: can_fwd,
-                        generation: my_gen,
-                    },
-                );
+                emit_navigated_with_caps(&nav_app, &nav_label, nav_id.clone(), s.to_string(), my_gen);
                 true
             })
             .on_page_load(move |_wv, payload| {
@@ -518,23 +550,13 @@ impl WebviewManager {
                 );
                 if !is_loading {
                     if let Some(wv) = load_app.get_webview(&load_label) {
-                        let (can_back, can_fwd) = query_webview_nav_caps(&wv);
                         if let Ok(curr_url) = wv.url() {
                             let u = curr_url.to_string();
                             if curr_url.scheme() == "http" || curr_url.scheme() == "https" {
                                 if let Some(mgr) = load_app.try_state::<Arc<WebviewManager>>() {
                                     mgr.record_navigated_url(&load_id, my_gen, &u);
                                 }
-                                let _ = load_app.emit(
-                                    "webview:navigated",
-                                    WebviewNavigatedEvent {
-                                        id: load_id.clone(),
-                                        url: u,
-                                        can_go_back: can_back,
-                                        can_go_forward: can_fwd,
-                                        generation: my_gen,
-                                    },
-                                );
+                                emit_navigated_with_caps(&load_app, &load_label, load_id.clone(), u, my_gen);
                             }
                         }
                     }
